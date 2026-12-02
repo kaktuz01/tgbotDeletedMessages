@@ -18,6 +18,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from .backup import send_backup
 from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, TRIAL_DAYS, classify, describe, status
 from .db import DB
+from .legal import OFFER_URL, terms_text
 from .logsetup import only_problems, read_tail
 from .safe import safe
 from .util import esc, fmt_date, fmt_short, fmt_ts
@@ -77,7 +78,8 @@ def main_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
     kb.button(text="📦 Бэкап", callback_data="bk")
     kb.button(text="🆘 Помощь", callback_data="h")
     kb.button(text="💎 Подписка", callback_data="sub")
-    layout = [2, 2, 1]
+    kb.button(text="📄 Оферта и условия", callback_data="of")
+    layout = [2, 2, 1, 1]
     if user_id in ADMINS:
         kb.button(text="👑 Админ", callback_data="adm")
         layout.append(1)
@@ -88,6 +90,17 @@ def main_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
 def help_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="✉️ Написать автору", url=CONTACT_URL)
+    kb.button(text="📄 Оферта и условия", callback_data="of")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def terms_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if OFFER_URL:
+        kb.button(text="📄 Полный текст оферты", url=OFFER_URL)
+    kb.button(text="✉️ Поддержка", url=CONTACT_URL)
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     return kb.as_markup()
@@ -319,6 +332,7 @@ def sub_kb(kind: str = "none") -> InlineKeyboardMarkup:
             text=f"⭐ {'Продлить' if kind == 'paid' else 'Оплатить'} на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐",
             callback_data="pay",
         )
+    kb.button(text="📄 Оферта и условия", callback_data="of")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     return kb.as_markup()
@@ -377,6 +391,16 @@ async def paid(msg: Message, db: DB):
         f"✅ <b>Оплата получена, спасибо!</b>\n{describe('paid', until)}",
         reply_markup=main_kb(msg.from_user.id),
     )
+
+
+@router.callback_query(F.data == "of")
+async def terms_view(cb: CallbackQuery):
+    await show(cb, terms_text(esc), terms_kb())
+
+
+@router.message(Command("terms"))
+async def terms_cmd(msg: Message):
+    await safe(msg.answer, terms_text(esc), reply_markup=terms_kb())
 
 
 @router.message(Command("paysupport"))

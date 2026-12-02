@@ -308,6 +308,7 @@ async def main():
         [
             BotCommand(command="start", description="Меню"),
             BotCommand(command="paysupport", description="Поддержка по оплате"),
+            BotCommand(command="terms", description="Оферта и условия"),
         ],
     )
     for admin in ADMINS:
@@ -319,6 +320,7 @@ async def main():
                 BotCommand(command="delfriend", description="Снять доступ: /delfriend @ник"),
                 BotCommand(command="friends", description="Список друзей"),
                 BotCommand(command="paysupport", description="Поддержка по оплате"),
+                BotCommand(command="terms", description="Оферта и условия"),
             ],
             scope=BotCommandScopeChat(chat_id=admin),
         )
