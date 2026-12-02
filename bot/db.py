@@ -76,6 +76,16 @@ CREATE INDEX IF NOT EXISTS idx_users_username ON users (username);
 CREATE TABLE IF NOT EXISTS pending_free (username TEXT PRIMARY KEY);
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS support_map (
+    admin_chat_id INTEGER NOT NULL,
+    admin_msg_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (admin_chat_id, admin_msg_id)
+);
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
 
 
@@ -150,6 +160,21 @@ class DB:
             "ORDER BY last_seen DESC, i.user_id"
         ) as c:
             return [dict(r) for r in await c.fetchall()]
+
+    async def support_link(self, admin_chat_id, admin_msg_id, user_id, ts):
+        """Remember which user a support message shown to an admin belongs to."""
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO support_map VALUES (?,?,?,?)", (admin_chat_id, admin_msg_id, user_id, ts)
+        )
+        await self.conn.commit()
+
+    async def support_user(self, admin_chat_id, admin_msg_id):
+        async with self.conn.execute(
+            "SELECT user_id FROM support_map WHERE admin_chat_id=? AND admin_msg_id=?",
+            (admin_chat_id, admin_msg_id),
+        ) as c:
+            r = await c.fetchone()
+        return r["user_id"] if r else None
 
     async def counts(self) -> dict:
         out = {}

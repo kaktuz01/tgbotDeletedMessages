@@ -3,7 +3,10 @@ import re
 import time
 
 from aiogram import BaseMiddleware, Bot, F, Router
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -60,7 +63,7 @@ HELP_TEXT = (
     f"<b>Оплата</b>\nПервые {TRIAL_DAYS} дня бесплатно, дальше подписка в ⭐ Telegram Stars. "
     "После окончания срока бот продолжает сохранять переписку, но уведомления и выгрузка "
     "закрыты до оплаты. Проблемы с оплатой — /paysupport\n\n"
-    "Вопросы и предложения — пишите автору 👇"
+    "Вопросы и предложения — напишите в поддержку 👇"
 )
 SETTING_LABELS = {
     "notify_deleted": "Уведомлять об удалённых",
@@ -87,9 +90,17 @@ def main_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def support_button(kb: InlineKeyboardBuilder, text: str = "✉️ Поддержка") -> None:
+    """In-bot support when admins are configured; otherwise a direct link as a fallback."""
+    if ADMINS:
+        kb.button(text=text, callback_data="sp")
+    else:
+        kb.button(text=text, url=CONTACT_URL)
+
+
 def help_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="✉️ Написать автору", url=CONTACT_URL)
+    support_button(kb)
     kb.button(text="📄 Оферта и условия", callback_data="of")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
@@ -100,7 +111,7 @@ def terms_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if OFFER_URL:
         kb.button(text="📄 Полный текст оферты", url=OFFER_URL)
-    kb.button(text="✉️ Поддержка", url=CONTACT_URL)
+    support_button(kb)
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     return kb.as_markup()
@@ -125,7 +136,9 @@ async def start_text(db: DB, user_id: int) -> str:
 
 
 @router.message(CommandStart())
-async def start(msg: Message, db: DB):
+async def start(msg: Message, db: DB, state: FSMContext | None = None):
+    if state is not None:
+        await state.clear()  # /start always leaves the support dialog
     await safe(msg.answer, await start_text(db, msg.from_user.id), reply_markup=main_kb(msg.from_user.id))
 
 
@@ -406,11 +419,11 @@ async def terms_cmd(msg: Message):
 @router.message(Command("paysupport"))
 async def paysupport(msg: Message):
     kb = InlineKeyboardBuilder()
-    kb.button(text="✉️ Написать автору", url=CONTACT_URL)
+    support_button(kb, "✉️ Написать в поддержку")
     await safe(
         msg.answer,
         "💬 <b>Поддержка по оплате</b>\nЕсли списали звёзды, а доступ не появился, "
-        "или нужен возврат — напишите автору, укажите свой ID и время платежа.",
+        "или нужен возврат — напишите в поддержку, укажите время платежа.",
         reply_markup=kb.as_markup(),
     )
 
@@ -619,7 +632,155 @@ def register_middlewares(dp) -> None:
     dp.update.outer_middleware(UserTracker())
 
 
+# ---------- support through the bot ----------
+
+class Support(StatesGroup):
+    ask = State()     # a user is writing to support
+    answer = State()  # an admin is writing an answer (data: to_user)
+
+
+TICKET_COOLDOWN = 30  # seconds between two tickets from one user
+_last_ticket: dict[int, float] = {}
+
+
+def _cancel_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✖️ Отмена", callback_data="spx")
+    return kb.as_markup()
+
+
+async def _open_support(target: Message, state: FSMContext):
+    await state.set_state(Support.ask)
+    await safe(
+        target.answer,
+        "✉️ <b>Поддержка</b>\n"
+        f"{LINE}\n"
+        "Опишите вопрос одним сообщением, можно приложить скриншот. "
+        "Я передам его автору, ответ придёт сюда, в этот чат.",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@router.callback_query(F.data == "sp")
+async def support_start(cb: CallbackQuery, state: FSMContext):
+    if not ADMINS:
+        await safe(cb.answer, "Поддержка пока не настроена", show_alert=True)
+        return
+    if isinstance(cb.message, Message):
+        await _open_support(cb.message, state)
+    await safe(cb.answer)
+
+
+@router.message(Command("support"))
+async def support_cmd(msg: Message, state: FSMContext):
+    if not ADMINS:
+        kb = InlineKeyboardBuilder()
+        kb.button(text="✉️ Написать автору", url=CONTACT_URL)
+        await safe(msg.answer, "Поддержка через бота пока не настроена.", reply_markup=kb.as_markup())
+        return
+    await _open_support(msg, state)
+
+
+@router.callback_query(F.data == "spx")
+async def support_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if isinstance(cb.message, Message):
+        await safe(cb.message.edit_text, "Отменено.", reply_markup=main_kb(cb.from_user.id))
+    await safe(cb.answer)
+
+
+@router.message(StateFilter(Support.ask))
+async def support_ticket(msg: Message, bot: Bot, db: DB, state: FSMContext):
+    if msg.text and msg.text.startswith("/"):
+        await state.clear()
+        raise SkipHandler()
+    u = msg.from_user
+    now = time.time()
+    if now - _last_ticket.get(u.id, 0) < TICKET_COOLDOWN:
+        await safe(msg.answer, "⏳ Подождите полминуты перед следующим обращением.")
+        return
+    _last_ticket[u.id] = now
+    await state.clear()
+    _, kind, until = await status(db, u.id)
+    who = esc(u.full_name) + (f" (@{esc(u.username)})" if u.username else "")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✍️ Ответить", callback_data=f"spa:{u.id}")
+    header = (
+        f"📨 <b>Обращение в поддержку</b>\n👤 {who}\n🆔 <code>{u.id}</code>\n{describe(kind, until)}\n"
+        "<i>Ответьте кнопкой или просто ответом (reply) на это сообщение.</i>"
+    )
+    delivered = 0
+    for admin in ADMINS:
+        h = await safe(bot.send_message, admin, header, reply_markup=kb.as_markup())
+        cp = await safe(bot.copy_message, admin, msg.chat.id, msg.message_id)
+        for sent_msg in (h, cp):
+            if sent_msg is not None:
+                await db.support_link(admin, sent_msg.message_id, u.id, int(now))
+        delivered += bool(h or cp)
+    log.info("support ticket from %s delivered to %s admin(s)", u.id, delivered)
+    await safe(
+        msg.answer,
+        "✅ Сообщение отправлено в поддержку. Ответ придёт сюда."
+        if delivered
+        else "⚠️ Не удалось отправить, попробуйте позже.",
+        reply_markup=main_kb(u.id),
+    )
+
+
+async def _deliver_answer(bot: Bot, msg: Message, user_id: int):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✉️ Ответить поддержке", callback_data="sp")
+    head = await safe(bot.send_message, user_id, "💬 <b>Ответ поддержки:</b>")
+    cp = await safe(bot.copy_message, user_id, msg.chat.id, msg.message_id, reply_markup=kb.as_markup())
+    ok = head is not None and cp is not None
+    log.info("support answer to %s: %s", user_id, "delivered" if ok else "failed")
+    await safe(
+        msg.answer,
+        f"✅ Ответ доставлен пользователю <code>{user_id}</code>." if ok
+        else "⚠️ Не доставлено: пользователь мог заблокировать бота.",
+    )
+
+
+@router.callback_query(F.data.startswith("spa:"))
+async def support_answer_start(cb: CallbackQuery, state: FSMContext):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    uid = int(cb.data[4:])
+    await state.set_state(Support.answer)
+    await state.update_data(to_user=uid)
+    if isinstance(cb.message, Message):
+        await safe(
+            cb.message.answer,
+            f"✍️ Напишите ответ пользователю <code>{uid}</code> одним сообщением (можно с фото).",
+            reply_markup=_cancel_kb(),
+        )
+    await safe(cb.answer)
+
+
+@router.message(StateFilter(Support.answer))
+async def support_answer_send(msg: Message, bot: Bot, state: FSMContext):
+    if msg.from_user.id not in ADMINS or (msg.text and msg.text.startswith("/")):
+        await state.clear()
+        raise SkipHandler()
+    uid = (await state.get_data()).get("to_user")
+    await state.clear()
+    if uid:
+        await _deliver_answer(bot, msg, int(uid))
+
+
+@router.message(F.reply_to_message)
+async def support_answer_by_reply(msg: Message, bot: Bot, db: DB):
+    """An admin can simply reply (swipe) to a forwarded ticket."""
+    if msg.from_user.id not in ADMINS or (msg.text and msg.text.startswith("/")):
+        raise SkipHandler()
+    uid = await db.support_user(msg.chat.id, msg.reply_to_message.message_id)
+    if uid is None:
+        raise SkipHandler()
+    await _deliver_answer(bot, msg, uid)
+
+
 # must stay the LAST message handler: anything else typed to the bot opens the menu
 @router.message(F.text)
-async def fallback(msg: Message, db: DB):
-    await start(msg, db)
+async def fallback(msg: Message, db: DB, state: FSMContext):
+    await start(msg, db, state)

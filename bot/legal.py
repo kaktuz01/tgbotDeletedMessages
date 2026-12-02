@@ -11,7 +11,7 @@ OFFER_URL = os.getenv("OFFER_URL", "").strip()
 SELLER_NAME = os.getenv("SELLER_NAME", "").strip()
 SELLER_INN = os.getenv("SELLER_INN", "").strip()
 SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "").strip()
-SUPPORT_TG = os.getenv("SUPPORT_TG", "kaktuz_01").strip().lstrip("@")
+SUPPORT_TG = os.getenv("SUPPORT_TG", "").strip().lstrip("@")
 
 
 def missing_settings() -> list[str]:
@@ -26,7 +26,11 @@ def terms_text(esc) -> str:
             + (f", ИНН {esc(SELLER_INN)}" if SELLER_INN else "")
             + "\n"
         )
-    contacts = f"Telegram @{esc(SUPPORT_TG)}" + (f", {esc(SUPPORT_EMAIL)}" if SUPPORT_EMAIL else "")
+    contacts = "кнопка «✉️ Поддержка» в боте (или /support)"
+    if SUPPORT_EMAIL:
+        contacts += f", {esc(SUPPORT_EMAIL)}"
+    if SUPPORT_TG:
+        contacts += f", Telegram @{esc(SUPPORT_TG)}"
     return (
         "📄 <b>Оферта и условия</b>\n"
         "━━━━━━━━━━━━━━━━\n"
