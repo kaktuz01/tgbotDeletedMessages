@@ -139,6 +139,8 @@ class DB:
         ):
             await self._ensure_column("support_tickets", col, ddl)
         await self._ensure_column("payments", "refunded_at", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("users", "source", "TEXT")          # ad campaign / "ref" / NULL
+        await self._ensure_column("users", "source_at", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("access", "remind_until", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("access", "remind_stage", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
@@ -418,6 +420,30 @@ class DB:
             [(r["connection_id"], r["chat_id"], r["message_id"]) for r in rows],
         )
         await self.conn.commit()
+
+    # ---- ad sources ----
+
+    async def set_source(self, user_id, source, ts) -> bool:
+        """First source wins; only for users who have never connected the bot."""
+        await self.conn.execute("INSERT OR IGNORE INTO users (user_id, last_seen) VALUES (?, ?)", (user_id, ts))
+        cur = await self.conn.execute(
+            "UPDATE users SET source=?, source_at=? WHERE user_id=? AND source IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM connections c WHERE c.user_id=users.user_id)",
+            (source, ts, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def source_stats(self):
+        async with self.conn.execute(
+            "SELECT u.source, COUNT(*) AS came, "
+            "SUM(EXISTS(SELECT 1 FROM connections c WHERE c.user_id=u.user_id)) AS connected, "
+            "SUM(EXISTS(SELECT 1 FROM payments p WHERE p.user_id=u.user_id AND p.refunded_at=0)) AS paid, "
+            "COALESCE(SUM((SELECT COALESCE(SUM(p.stars),0) FROM payments p "
+            "WHERE p.user_id=u.user_id AND p.refunded_at=0)),0) AS stars "
+            "FROM users u WHERE u.source IS NOT NULL GROUP BY u.source ORDER BY came DESC"
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
 
     async def counts(self) -> dict:
         out = {}

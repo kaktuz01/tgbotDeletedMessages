@@ -179,6 +179,10 @@ async def start(msg: Message, db: DB, state: FSMContext | None = None, command: 
     args = command.args if command else None
     if args and args.startswith("ref_"):
         await _apply_referral(db, msg.from_user.id, args[4:])
+    elif args and args.startswith("src_"):
+        src = re.sub(r"[^A-Za-z0-9_-]", "", args[4:])[:40]
+        if src and await db.set_source(msg.from_user.id, src, int(time.time())):
+            log.info("new user %s from source %s", msg.from_user.id, src)
     uid = msg.from_user.id
     await safe(msg.answer, await start_text(db, uid), reply_markup=await menu_markup(db, uid))
 
@@ -194,6 +198,7 @@ async def _apply_referral(db: DB, user_id: int, raw: str):
     if not (await db.get_access(referrer) or await db.has_connection(referrer)):
         return  # unknown referrer
     if await db.set_referrer(user_id, referrer, int(time.time())):
+        await db.set_source(user_id, "ref", int(time.time()))
         log.info("referral: %s invited by %s", user_id, referrer)
 
 
@@ -606,6 +611,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
+    kb.button(text="📊 Источники рекламы", callback_data="src")
     kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
     kb.button(text="🧹 Очистить старые медиа сейчас", callback_data="mcl")
     kb.button(text="📜 Логи: 300 строк", callback_data="lg:300")
@@ -749,6 +755,50 @@ async def media_cleanup_now(cb: CallbackQuery, db: DB):
     files, freed = await cleanup_media(db)
     await safe(cb.answer, f"Удалено файлов: {files}, освобождено: {human(freed)}", show_alert=True)
     await render_admin(cb, db)
+
+
+@router.callback_query(F.data == "src")
+async def sources_view(cb: CallbackQuery, bot: Bot, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    rows = await db.source_stats()
+    me = await bot.me()
+    lines = []
+    for r in rows:
+        name = "🎁 рефералы" if r["source"] == "ref" else f"<code>{esc(r['source'])}</code>"
+        conv = f"{100 * r['connected'] / r['came']:.0f}%" if r["came"] else "—"
+        lines.append(
+            f"{name}\n    пришли: <b>{r['came']}</b> · подключили: <b>{r['connected']}</b> ({conv})"
+            f" · оплатили: <b>{r['paid']}</b> · ⭐ {r['stars']}"
+        )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="◀ Админ", callback_data="adm")
+    text = (
+        f"📊 <b>Источники рекламы</b>\n{LINE}\n"
+        + ("\n".join(lines) if lines else "Пока никто не пришёл по меткам.")
+        + "\n\n<b>Новая ссылка:</b> отправьте <code>/src название</code>, например <code>/src funpay1</code>.\n"
+        f"Ссылка будет вида <code>https://t.me/{esc(me.username)}?start=src_funpay1</code>.\n"
+        "<i>Считаются только новые пользователи; «подключили» — подключили бота в Telegram для бизнеса.</i>"
+    )
+    await show(cb, text, kb.as_markup())
+
+
+@router.message(Command("src"))
+async def source_link_cmd(msg: Message, command: CommandObject, bot: Bot):
+    if not _is_admin(msg):
+        return
+    name = re.sub(r"[^A-Za-z0-9_-]", "", (command.args or "").strip())[:40]
+    if not name:
+        await safe(msg.answer, "Укажите название латиницей: <code>/src funpay1</code>")
+        return
+    me = await bot.me()
+    link = f"https://t.me/{me.username}?start=src_{name}"
+    await safe(
+        msg.answer,
+        f"🔗 Ссылка для источника <b>{esc(name)}</b>:\n<code>{link}</code>\n\n"
+        "Вставьте её в рекламу. Статистика — «👑 Админ → 📊 Источники рекламы».",
+    )
 
 
 @router.callback_query(F.data == "adm")
