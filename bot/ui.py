@@ -26,7 +26,7 @@ from .db import DB
 from .legal import OFFER_URL, terms_text
 from .logsetup import only_problems, read_tail
 from .safe import safe
-from .util import esc, fmt_date, fmt_short, fmt_ts
+from .util import esc, fmt_date, fmt_short, fmt_ts, plural
 
 log = logging.getLogger("bot.ui")
 router = Router()
@@ -448,6 +448,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     import time
 
     st = await db.stats(int(time.time()))
+    rating_n, rating_avg = await db.rating_stats()
     friends = await db.free_list()
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
@@ -463,7 +464,8 @@ async def render_admin(cb: CallbackQuery, db: DB):
         f"🎁 На пробном периоде: <b>{st['trial']}</b>\n"
         f"💎 С активной подпиской: <b>{st['paid']}</b>\n"
         f"🤝 Друзей (бесплатно): <b>{st['friends']}</b>\n"
-        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} платежей)\n"
+        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')})\n"
+        + (f"🏅 Оценка поддержки: <b>{rating_avg:.1f}</b>/5 ({rating_n} {plural(rating_n, 'оценка', 'оценки', 'оценок')})\n" if rating_n else "")
         + "\n<b>Друзья</b> (бесплатный доступ)"
         + ("\nНажмите на друга, чтобы снять доступ:" if friends else "\nПока никого.")
         + "\n\nКоманды: /addfriend @ник · /delfriend @ник · /friends"
@@ -712,6 +714,40 @@ async def _open_ticket(target: Message, db: DB, user_id: int):
     )
     if prompt is not None:
         await db.ticket_set_prompt(user_id, prompt.message_id)
+        await _move_close_button(target.bot, db, user_id, prompt.message_id)
+
+
+async def _move_close_button(bot: Bot, db: DB, user_id: int, new_msg_id: int | None):
+    """Keep "✅ Вопрос решён" only under the latest support message."""
+    t = await db.ticket(user_id)
+    old = t["kb_msg_id"] if t else None
+    if old and old != new_msg_id:
+        await safe(bot.edit_message_reply_markup, chat_id=user_id, message_id=old, reply_markup=None)
+    await db.ticket_set_kb(user_id, new_msg_id)
+
+
+def _rating_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for n in range(1, 6):
+        kb.button(text=f"{n} ⭐", callback_data=f"rt:{n}")
+    kb.adjust(5)
+    return kb.as_markup()
+
+
+def _duration(sec: int) -> str:
+    m = max(1, sec // 60)
+    return f"{m} мин" if m < 60 else f"{m // 60} ч {m % 60} мин"
+
+
+def _report(t: dict, by_user: bool) -> str:
+    head = "✅ <b>Обращение закрыто</b>" if by_user else "✅ <b>Поддержка закрыла обращение</b>"
+    dur = _duration(int(time.time()) - t["opened_at"]) if t.get("opened_at") else "—"
+    return (
+        f"{head}\n"
+        f"⏱ Длительность: {dur}\n"
+        f"💬 Ваших сообщений: {t.get('msgs_in', 0)} · ответов поддержки: {t.get('msgs_out', 0)}\n\n"
+        "Оцените, пожалуйста, поддержку:"
+    )
 
 
 @router.callback_query(F.data == "sp")
@@ -737,7 +773,9 @@ async def support_cmd(msg: Message, db: DB):
 async def _close_ticket(bot: Bot, db: DB, user_id: int, by_user: bool):
     t = await db.ticket(user_id)
     if not t or not t["is_open"]:
-        return False
+        return None
+    if t["kb_msg_id"]:
+        await safe(bot.edit_message_reply_markup, chat_id=user_id, message_id=t["kb_msg_id"], reply_markup=None)
     await db.ticket_close(user_id, int(time.time()))
     note = "✅ Пользователь закрыл обращение" if by_user else "✅ Обращение закрыто поддержкой"
     if SUPPORT_CHAT_ID and t["thread_id"]:
@@ -747,15 +785,46 @@ async def _close_ticket(bot: Bot, db: DB, user_id: int, by_user: bool):
         for admin in ADMINS:
             await safe(bot.send_message, admin, f"{note} <code>{user_id}</code>")
     log.info("support ticket of %s closed by %s", user_id, "user" if by_user else "support")
-    return True
+    await safe(bot.send_message, user_id, _report(t, by_user), reply_markup=_rating_kb())
+    return t
 
 
 @router.callback_query(F.data == "spc")
 async def support_close(cb: CallbackQuery, bot: Bot, db: DB):
-    await _close_ticket(bot, db, cb.from_user.id, by_user=True)
+    closed = await _close_ticket(bot, db, cb.from_user.id, by_user=True)
+    if isinstance(cb.message, Message) and cb.message.reply_markup:
+        await safe(cb.message.edit_reply_markup, reply_markup=None)  # an old button, if any
+    await safe(cb.answer, None if closed else "Обращение уже закрыто")
+
+
+@router.callback_query(F.data.startswith("rt:"))
+async def support_rate(cb: CallbackQuery, bot: Bot, db: DB):
+    try:
+        n = int(cb.data[3:])
+    except ValueError:
+        n = 0
+    if not 1 <= n <= 5:
+        await safe(cb.answer)
+        return
+    uid = cb.from_user.id
+    if not await db.rate_ticket(uid, n, int(time.time())):
+        if isinstance(cb.message, Message):
+            await safe(cb.message.edit_reply_markup, reply_markup=None)
+        await safe(cb.answer, "Оценка уже учтена")
+        return
+    stars = "★" * n + "☆" * (5 - n)
     if isinstance(cb.message, Message):
-        await safe(cb.message.edit_reply_markup, reply_markup=None)
-    await safe(cb.answer, "Обращение закрыто. Спасибо!")
+        body = (cb.message.html_text or "").replace("Оцените, пожалуйста, поддержку:", "").rstrip()
+        await safe(cb.message.edit_text, f"{body}\n\nВаша оценка: {stars}\nСпасибо! 🙌", reply_markup=None)
+    await safe(cb.answer, "Спасибо за оценку!")
+    t = await db.ticket(uid)
+    note = f"⭐ Оценка поддержки: <b>{n}/5</b> {stars}"
+    if SUPPORT_CHAT_ID and t and t["thread_id"]:
+        await safe(bot.send_message, SUPPORT_CHAT_ID, note, message_thread_id=t["thread_id"])
+    else:
+        for admin in ADMINS:
+            await safe(bot.send_message, admin, f"{note} от <code>{uid}</code>")
+    log.info("support rating from %s: %s", uid, n)
 
 
 # legacy button from older answers
@@ -839,6 +908,8 @@ async def _deliver_answer(bot: Bot, db: DB, msg: Message, user_id: int) -> bool:
     ok = r is not None
     log.info("support answer to %s: %s", user_id, "delivered" if ok else "failed")
     if ok:
+        await db.ticket_count(user_id, "msgs_out")
+        await _move_close_button(bot, db, user_id, r.message_id)
         await _ack(bot, msg)
     else:
         await safe(msg.reply, "⚠️ Не доставлено: пользователь мог заблокировать бота.")
@@ -856,11 +927,7 @@ async def support_close_topic(msg: Message, bot: Bot, db: DB):
     uid = await db.user_by_thread(msg.message_thread_id) if msg.message_thread_id else None
     if uid is None:
         return
-    if await _close_ticket(bot, db, uid, by_user=False):
-        await safe(
-            bot.send_message, uid,
-            "✅ Поддержка закрыла обращение. Если вопрос остался — нажмите «✉️ Поддержка» в меню.",
-        )
+    await _close_ticket(bot, db, uid, by_user=False)  # the user gets the report and the rating
 
 
 @router.message(F.func(_in_support_chat))
@@ -943,10 +1010,12 @@ async def support_user_message(msg: Message, bot: Bot, db: DB):
         return
     if not await _ack(bot, msg):
         await safe(msg.reply, "✅ Отправлено")
+    await db.ticket_count(msg.from_user.id, "msgs_in")
     if t["prompt_msg_id"]:  # shrink the long invitation into one line
+        holder = t["kb_msg_id"] == t["prompt_msg_id"]
         await safe(
             bot.edit_message_text, "✉️ Вы пишете в поддержку. Ответ придёт сюда.",
-            chat_id=msg.chat.id, message_id=t["prompt_msg_id"], reply_markup=_close_kb(),
+            chat_id=msg.chat.id, message_id=t["prompt_msg_id"], reply_markup=_close_kb() if holder else None,
         )
         await db.ticket_set_prompt(msg.from_user.id, None)
 

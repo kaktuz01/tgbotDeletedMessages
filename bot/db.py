@@ -97,6 +97,11 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     updated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_thread ON support_tickets (thread_id);
+CREATE TABLE IF NOT EXISTS support_ratings (
+    user_id INTEGER NOT NULL,
+    rating INTEGER NOT NULL,
+    ts INTEGER NOT NULL
+);
 """
 
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
@@ -114,6 +119,14 @@ class DB:
         # migration for databases created before media_file_id existed
         await self._ensure_column("messages", "media_file_id", "TEXT")
         await self._ensure_column("settings", "notify_unknown", "INTEGER NOT NULL DEFAULT 0")
+        for col, ddl in (
+            ("kb_msg_id", "INTEGER"),               # the only message that carries "question solved"
+            ("opened_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("msgs_in", "INTEGER NOT NULL DEFAULT 0"),
+            ("msgs_out", "INTEGER NOT NULL DEFAULT 0"),
+            ("rating_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            await self._ensure_column("support_tickets", col, ddl)
         await self.conn.commit()
 
     async def _ensure_column(self, table: str, column: str, ddl: str):
@@ -199,6 +212,12 @@ class DB:
     async def ticket_open(self, user_id, ts, keep_thread: bool = False):
         """Open (or keep open) the user's ticket. A ticket opened anew re-sends the staff card."""
         await self.conn.execute("INSERT OR IGNORE INTO support_tickets (user_id) VALUES (?)", (user_id,))
+        # a ticket that starts anew: fresh counters for the closing report
+        await self.conn.execute(
+            "UPDATE support_tickets SET opened_at=?, msgs_in=0, msgs_out=0, rating_pending=0 "
+            "WHERE user_id=? AND is_open=0",
+            (ts, user_id),
+        )
         if not keep_thread:
             await self.conn.execute(
                 "UPDATE support_tickets SET notified=0 WHERE user_id=? AND is_open=0", (user_id,)
@@ -210,7 +229,8 @@ class DB:
 
     async def ticket_close(self, user_id, ts):
         await self.conn.execute(
-            "UPDATE support_tickets SET is_open=0, was_closed=1, prompt_msg_id=NULL, updated=? WHERE user_id=?",
+            "UPDATE support_tickets SET is_open=0, was_closed=1, prompt_msg_id=NULL, kb_msg_id=NULL, "
+            "rating_pending=1, updated=? WHERE user_id=?",
             (ts, user_id),
         )
         await self.conn.commit()
@@ -232,6 +252,33 @@ class DB:
             "UPDATE support_tickets SET notified=1, was_closed=0 WHERE user_id=?", (user_id,)
         )
         await self.conn.commit()
+
+    async def ticket_set_kb(self, user_id, msg_id):
+        await self.conn.execute("UPDATE support_tickets SET kb_msg_id=? WHERE user_id=?", (msg_id, user_id))
+        await self.conn.commit()
+
+    async def ticket_count(self, user_id, column: str):
+        if column not in ("msgs_in", "msgs_out"):
+            raise ValueError(column)
+        await self.conn.execute(f"UPDATE support_tickets SET {column}={column}+1 WHERE user_id=?", (user_id,))
+        await self.conn.commit()
+
+    async def rate_ticket(self, user_id, rating, ts) -> bool:
+        """Store the rating once per closed ticket."""
+        cur = await self.conn.execute(
+            "UPDATE support_tickets SET rating_pending=0 WHERE user_id=? AND rating_pending=1", (user_id,)
+        )
+        if cur.rowcount == 0:
+            await self.conn.commit()
+            return False
+        await self.conn.execute("INSERT INTO support_ratings VALUES (?,?,?)", (user_id, rating, ts))
+        await self.conn.commit()
+        return True
+
+    async def rating_stats(self):
+        async with self.conn.execute("SELECT COUNT(*) n, AVG(rating) avg FROM support_ratings") as c:
+            r = await c.fetchone()
+        return r["n"], r["avg"]
 
     async def user_by_thread(self, thread_id):
         async with self.conn.execute(

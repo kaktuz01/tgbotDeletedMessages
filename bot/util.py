@@ -21,6 +21,16 @@ def get_tz():
         return timezone.utc
 
 
+def plural(n: int, one: str, few: str, many: str) -> str:
+    """Russian plural: 1 оценка, 2 оценки, 5 оценок."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
 def fmt_date(ts: int) -> str:
     return datetime.fromtimestamp(ts, get_tz()).strftime("%d.%m.%Y")
 
