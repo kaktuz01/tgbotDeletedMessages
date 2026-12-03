@@ -346,6 +346,7 @@ async def main():
                 BotCommand(command="addfriend", description="Добавить друга: /addfriend @ник"),
                 BotCommand(command="delfriend", description="Снять доступ: /delfriend @ник"),
                 BotCommand(command="friends", description="Список друзей"),
+                BotCommand(command="refund", description="Возврат звёзд: /refund ID"),
                 BotCommand(command="paysupport", description="Поддержка по оплате"),
                 BotCommand(command="support", description="Написать в поддержку"),
             ] + terms_cmd,

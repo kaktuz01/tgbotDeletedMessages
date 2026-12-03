@@ -46,7 +46,7 @@ def format_report(s: dict) -> str:
     lines = [
         f"💾 Данные бота: <b>{human(s['bot'])}</b> "
         f"(база {human(s['db'])}, медиа {human(s['media'])}, логи {human(s['logs'])})",
-        f"🖴 Диск: занято {human(s['disk_used'])} из {human(s['disk_total'])}, "
+        f"🗄 Диск сервера: занято {human(s['disk_used'])} из {human(s['disk_total'])}, "
         f"свободно <b>{human(s['disk_free'])}</b>",
     ]
     if s.get("quota"):

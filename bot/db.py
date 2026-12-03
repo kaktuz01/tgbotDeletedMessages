@@ -138,6 +138,7 @@ class DB:
             ("rating_pending", "INTEGER NOT NULL DEFAULT 0"),
         ):
             await self._ensure_column("support_tickets", col, ddl)
+        await self._ensure_column("payments", "refunded_at", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("access", "remind_until", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("access", "remind_stage", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
@@ -547,7 +548,8 @@ class DB:
     async def add_paid(self, user_id, days, charge_id, stars, now) -> int | None:
         """Extend the subscription. Returns new paid_until, or None for a duplicate charge."""
         cur = await self.conn.execute(
-            "INSERT OR IGNORE INTO payments VALUES (?,?,?,?)", (charge_id, user_id, stars, now)
+            "INSERT OR IGNORE INTO payments (charge_id, user_id, stars, ts) VALUES (?,?,?,?)",
+            (charge_id, user_id, stars, now),
         )
         if cur.rowcount == 0:
             await self.conn.commit()
@@ -559,6 +561,51 @@ class DB:
         )
         await self.conn.commit()
         return (await self.get_access(user_id))["paid_until"]
+
+    # ---- payments / refunds ----
+
+    async def recent_payments(self, limit=10):
+        async with self.conn.execute(
+            "SELECT p.rowid AS id, p.*, u.username, u.name FROM payments p "
+            "LEFT JOIN users u ON u.user_id=p.user_id ORDER BY p.ts DESC LIMIT ?",
+            (limit,),
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def payment_by_id(self, pid):
+        async with self.conn.execute(
+            "SELECT p.rowid AS id, p.*, u.username, u.name FROM payments p "
+            "LEFT JOIN users u ON u.user_id=p.user_id WHERE p.rowid=?",
+            (pid,),
+        ) as c:
+            r = await c.fetchone()
+        return dict(r) if r else None
+
+    async def last_refundable_payment(self, user_id):
+        async with self.conn.execute(
+            "SELECT rowid AS id FROM payments WHERE user_id=? AND refunded_at=0 ORDER BY ts DESC LIMIT 1",
+            (user_id,),
+        ) as c:
+            r = await c.fetchone()
+        return r["id"] if r else None
+
+    async def mark_refunded(self, charge_id, ts, days) -> bool:
+        """Mark a payment refunded and take back the days it bought. Only the first call counts."""
+        async with self.conn.execute("SELECT user_id FROM payments WHERE charge_id=?", (charge_id,)) as c:
+            r = await c.fetchone()
+        if not r:
+            return False
+        cur = await self.conn.execute(
+            "UPDATE payments SET refunded_at=? WHERE charge_id=? AND refunded_at=0", (ts, charge_id)
+        )
+        if cur.rowcount == 0:
+            await self.conn.commit()
+            return False
+        await self.conn.execute(
+            "UPDATE access SET paid_until = MAX(0, paid_until - ?) WHERE user_id=?", (days * 86400, r["user_id"])
+        )
+        await self.conn.commit()
+        return True
 
     async def touch_nudge(self, user_id, ts):
         await self.conn.execute("UPDATE access SET last_nudge=? WHERE user_id=?", (ts, user_id))
@@ -587,10 +634,11 @@ class DB:
         ) as c:
             r = dict(await c.fetchone())
         async with self.conn.execute(
-            "SELECT COUNT(*) n, COALESCE(SUM(stars),0) stars FROM payments"
+            "SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN refunded_at=0 THEN stars ELSE 0 END),0) stars, "
+            "COALESCE(SUM(refunded_at>0),0) refunds FROM payments"
         ) as c:
             p = await c.fetchone()
-        r["payments"], r["stars"] = p["n"], p["stars"]
+        r["payments"], r["stars"], r["refunds"] = p["n"], p["stars"], p["refunds"]
         return r
 
     # ---- users directory (for granting access by @username) ----

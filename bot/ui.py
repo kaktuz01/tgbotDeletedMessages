@@ -551,6 +551,13 @@ async def paid(msg: Message, db: DB):
     )
 
 
+@router.message(F.refunded_payment)
+async def refunded(msg: Message, db: DB):
+    rp = msg.refunded_payment
+    if await db.mark_refunded(rp.telegram_payment_charge_id, int(time.time()), PLAN_DAYS):
+        log.info("payment %s refunded outside the bot, access reduced", rp.telegram_payment_charge_id)
+
+
 @router.callback_query(F.data == "of")
 async def terms_view(cb: CallbackQuery):
     if not OFFER_URL:
@@ -596,6 +603,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
+    kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
     kb.button(text="📜 Логи: 300 строк", callback_data="lg:300")
     kb.button(text="⚠️ Логи: только ошибки", callback_data="lg:err")
     for f in friends:
@@ -608,7 +616,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
         f"🎁 На пробном периоде: <b>{st['trial']}</b>\n"
         f"💎 С активной подпиской: <b>{st['paid']}</b>\n"
         f"🤝 Друзей (бесплатно): <b>{st['friends']}</b>\n"
-        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')})\n"
+        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')}{f", возвратов: {st['refunds']}" if st['refunds'] else ""})\n"
         + (f"🏅 Оценка поддержки: <b>{rating_avg:.1f}</b>/5 ({rating_n} {plural(rating_n, 'оценка', 'оценки', 'оценок')})\n" if rating_n else "")
         + "\n" + disk + "\n"
         + "\n<b>Друзья</b> (бесплатный доступ)"
@@ -626,6 +634,104 @@ async def full_backup_now(cb: CallbackQuery, bot: Bot, db: DB):
     await safe(cb.answer, "Готовлю полный бэкап…")
     if not await send_full_backup(bot, db, cb.from_user.id):
         await safe(bot.send_message, cb.from_user.id, "⚠️ Не удалось сделать полный бэкап, подробности в логах.")
+
+
+def _payer(p: dict) -> str:
+    who = esc(p.get("name") or str(p["user_id"]))
+    return who + (f" (@{esc(p['username'])})" if p.get("username") else "")
+
+
+@router.callback_query(F.data == "pl")
+async def payments_view(cb: CallbackQuery, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    rows = await db.recent_payments(10)
+    kb = InlineKeyboardBuilder()
+    lines = []
+    for i, p in enumerate(rows, 1):
+        state = f"↩️ возвращён {fmt_short(p['refunded_at'])}" if p["refunded_at"] else "✅"
+        lines.append(f"<b>{i}.</b> {_payer(p)} · {p['stars']} ⭐ · {fmt_short(p['ts'])} · {state}")
+        if not p["refunded_at"]:
+            kb.button(text=f"↩️ Вернуть #{i} · {p['stars']} ⭐", callback_data=f"rq:{p['id']}")
+    kb.button(text="◀ Админ", callback_data="adm")
+    kb.adjust(1)
+    text = (
+        f"↩️ <b>Платежи и возвраты</b>\n{LINE}\n"
+        + ("\n".join(lines) if lines else "Платежей пока нет.")
+        + "\n\n<i>Возврат вернёт звёзды пользователю и уберёт купленные дни. "
+        "Можно и командой: /refund ID_пользователя</i>"
+    )
+    await show(cb, text, kb.as_markup())
+
+
+def _refund_confirm(p: dict):
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"↩️ Да, вернуть {p['stars']} ⭐", callback_data=f"ry:{p['id']}")
+    kb.button(text="◀ Отмена", callback_data="pl")
+    kb.adjust(1)
+    text = (
+        "↩️ <b>Вернуть платёж?</b>\n"
+        f"👤 {_payer(p)}\n🆔 <code>{p['user_id']}</code>\n"
+        f"⭐ {p['stars']} · {fmt_ts(p['ts'])}\n\n"
+        f"Звёзды вернутся пользователю, а его доступ уменьшится на {PLAN_DAYS} дней."
+    )
+    return text, kb.as_markup()
+
+
+@router.callback_query(F.data.startswith("rq:"))
+async def refund_ask(cb: CallbackQuery, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    p = await db.payment_by_id(int(cb.data[3:]))
+    if not p or p["refunded_at"]:
+        await safe(cb.answer, "Платёж не найден или уже возвращён", show_alert=True)
+        return
+    text, kb = _refund_confirm(p)
+    await show(cb, text, kb)
+
+
+@router.message(Command("refund"))
+async def refund_cmd(msg: Message, command: CommandObject, db: DB):
+    if not _is_admin(msg):
+        return
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        await safe(msg.answer, "Укажите ID пользователя: <code>/refund 123456789</code> (ID есть в обращении в поддержку)")
+        return
+    pid = await db.last_refundable_payment(int(arg))
+    if pid is None:
+        await safe(msg.answer, "У этого пользователя нет платежей, которые можно вернуть.")
+        return
+    text, kb = _refund_confirm(await db.payment_by_id(pid))
+    await safe(msg.answer, text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("ry:"))
+async def refund_do(cb: CallbackQuery, bot: Bot, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    p = await db.payment_by_id(int(cb.data[3:]))
+    if not p or p["refunded_at"]:
+        await safe(cb.answer, "Платёж не найден или уже возвращён", show_alert=True)
+        return
+    try:
+        await bot.refund_star_payment(p["user_id"], p["charge_id"])
+    except Exception as e:  # e.g. CHARGE_ALREADY_REFUNDED, too old, network
+        log.warning("refund of %s failed: %s", p["charge_id"], e)
+        await safe(cb.answer, f"Telegram отклонил возврат: {e}"[:190], show_alert=True)
+        return
+    await db.mark_refunded(p["charge_id"], int(time.time()), PLAN_DAYS)
+    log.info("refunded %s stars to %s (charge %s) by admin %s", p["stars"], p["user_id"], p["charge_id"], cb.from_user.id)
+    await safe(
+        bot.send_message, p["user_id"],
+        f"↩️ <b>Возврат выполнен:</b> {p['stars']} ⭐ вернулись на ваш баланс. "
+        f"Срок доступа уменьшен на {PLAN_DAYS} дней.",
+    )
+    await safe(cb.answer, "Возврат выполнен")
+    await payments_view(cb, db)
 
 
 @router.callback_query(F.data == "adm")
