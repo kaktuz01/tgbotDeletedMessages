@@ -1,13 +1,15 @@
 # Оформление бота в @BotFather
 
-Картинки: `docs/brand/avatar.png` (аватар, 640×640) и `docs/brand/description.png` (картинка в пустом чате, 640×360).
-Исходники для правок: `docs/brand/src/*.html` (рендер: `node docs/brand/src/render.js <html> <png> <ширина> <высота>`).
+Картинки: `docs/brand/avatar@2x.png` (аватар, 1280×1280) и `docs/brand/description@2x.png` (картинка в пустом чате, 1280×720).
+Версии без `@2x` — то же самое в 640×640 и 640×360, если BotFather не примет большой размер.
+Отправляйте в BotFather в высоком качестве (HD), иначе Telegram пережмёт картинку.
+Исходники для правок: `docs/brand/src/*.html` (рендер: `node docs/brand/src/render.js <html> <png> <ширина> <высота> [масштаб]`).
 
 ## 1. Имя бота (`/setname`)
 **Сейвик**
 
 ## 2. Аватар (`/setuserpic`)
-Отправьте `docs/brand/avatar.png` как фото.
+Отправьте `docs/brand/avatar@2x.png` как фото.
 
 ## 3. Описание в пустом чате (`/setdescription`, до 512 символов)
 ```
@@ -23,7 +25,7 @@
 ```
 
 ## 4. Картинка описания (`/setdescriptionpic`)
-Отправьте `docs/brand/description.png`.
+Отправьте `docs/brand/description@2x.png`.
 
 ## 5. Короткое описание в профиле (`/setabouttext`, до 120 символов)
 ```
