@@ -81,8 +81,9 @@ def main_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
     kb.button(text="📦 Бэкап", callback_data="bk")
     kb.button(text="🆘 Помощь", callback_data="h")
     kb.button(text="💎 Подписка", callback_data="sub")
-    kb.button(text="📄 Оферта и условия", callback_data="of")
-    layout = [2, 2, 1, 1]
+    if OFFER_URL:  # the offer is shown only when it is configured
+        kb.button(text="📄 Оферта и условия", callback_data="of")
+    layout = [2, 2, 1] + ([1] if OFFER_URL else [])
     if user_id in ADMINS:
         kb.button(text="👑 Админ", callback_data="adm")
         layout.append(1)
@@ -101,7 +102,8 @@ def support_button(kb: InlineKeyboardBuilder, text: str = "✉️ Поддерж
 def help_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     support_button(kb)
-    kb.button(text="📄 Оферта и условия", callback_data="of")
+    if OFFER_URL:  # the offer is shown only when it is configured
+        kb.button(text="📄 Оферта и условия", callback_data="of")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     return kb.as_markup()
@@ -345,7 +347,8 @@ def sub_kb(kind: str = "none") -> InlineKeyboardMarkup:
             text=f"⭐ {'Продлить' if kind == 'paid' else 'Оплатить'} на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐",
             callback_data="pay",
         )
-    kb.button(text="📄 Оферта и условия", callback_data="of")
+    if OFFER_URL:  # the offer is shown only when it is configured
+        kb.button(text="📄 Оферта и условия", callback_data="of")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     return kb.as_markup()
@@ -408,11 +411,16 @@ async def paid(msg: Message, db: DB):
 
 @router.callback_query(F.data == "of")
 async def terms_view(cb: CallbackQuery):
+    if not OFFER_URL:
+        await safe(cb.answer)
+        return
     await show(cb, terms_text(esc), terms_kb())
 
 
 @router.message(Command("terms"))
 async def terms_cmd(msg: Message):
+    if not OFFER_URL:
+        raise SkipHandler()  # not configured: behave like any other text (menu)
     await safe(msg.answer, terms_text(esc), reply_markup=terms_kb())
 
 

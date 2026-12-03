@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 from .backup import backup_loop
 from .billing import ADMINS, TRIAL_DAYS, describe, status
 from .db import DB
+from .legal import OFFER_URL
 from .logsetup import log_startup, setup_logging
 from .safe import safe
 from .ui import quick_ignore_kb, sub_kb
@@ -303,14 +304,14 @@ async def main():
     dp.include_router(ui_router)
     dp.errors.register(on_error)
     register_middlewares(dp)
+    terms_cmd = [BotCommand(command="terms", description="Оферта и условия")] if OFFER_URL else []
     await safe(
         bot.set_my_commands,
         [
             BotCommand(command="start", description="Меню"),
             BotCommand(command="paysupport", description="Поддержка по оплате"),
-            BotCommand(command="terms", description="Оферта и условия"),
             BotCommand(command="support", description="Написать в поддержку"),
-        ],
+        ] + terms_cmd,
     )
     for admin in ADMINS:
         await safe(
@@ -321,9 +322,8 @@ async def main():
                 BotCommand(command="delfriend", description="Снять доступ: /delfriend @ник"),
                 BotCommand(command="friends", description="Список друзей"),
                 BotCommand(command="paysupport", description="Поддержка по оплате"),
-                BotCommand(command="terms", description="Оферта и условия"),
                 BotCommand(command="support", description="Написать в поддержку"),
-            ],
+            ] + terms_cmd,
             scope=BotCommandScopeChat(chat_id=admin),
         )
     task = asyncio.create_task(backup_loop(bot, db))

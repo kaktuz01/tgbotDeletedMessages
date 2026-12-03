@@ -11,7 +11,7 @@ import aiogram
 
 from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, TRIAL_DAYS
 from .db import DB
-from .legal import PRICE_RUB, missing_settings
+from .legal import OFFER_URL, missing_settings
 from .safe import safe
 from .util import get_tz
 from .version import __version__
@@ -80,8 +80,9 @@ async def log_startup(bot, db: DB, media_dir) -> None:
         "config: price_stars=%s plan_days=%s trial_days=%s admins=%s db=%s media_dir=%s",
         PRICE_STARS, PLAN_DAYS, TRIAL_DAYS, len(ADMINS), db.path, media_dir,
     )
-    log.info("terms: price_rub=%s", PRICE_RUB)
-    if missing_settings():
+    if not OFFER_URL:
+        log.info("terms: offer is hidden (OFFER_URL not set)")
+    elif missing_settings():
         log.warning("terms: not set %s - payment providers require seller details and an offer link",
                     ", ".join(missing_settings()))
     c = await db.counts()
