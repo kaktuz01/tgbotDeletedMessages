@@ -38,7 +38,7 @@ CONTACT_URL = "https://t.me/kaktuz_01"
 LINE = "━━━━━━━━━━━━━━━━"
 
 START_TEXT = (
-    "🕵️ <b>Ничего не пропадёт</b>\n"
+    "💾 <b>Сейвик</b> — ничего не пропадёт\n"
     f"{LINE}\n"
     "Я сохраняю переписку из ваших личных чатов и присылаю то, что собеседник "
     "удалил или изменил.\n\n"
@@ -229,7 +229,7 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
     link = f"https://t.me/{me.username}?start=ref_{uid}"
     invited, rewarded = await db.ref_stats(uid)
     share_text = (
-        "Бот сохраняет удалённые и изменённые сообщения в Telegram. "
+        "Сейвик сохраняет удалённые и изменённые сообщения в Telegram. "
         f"По моей ссылке +{REF_DAYS_TEXT} бесплатно 👇"
     )
     kb = InlineKeyboardBuilder()
