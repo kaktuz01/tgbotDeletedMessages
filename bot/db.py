@@ -401,6 +401,24 @@ class DB:
         await self.conn.commit()
         return n, paths
 
+    # ---- media retention ----
+
+    async def old_media(self, cutoff, limit=5000):
+        async with self.conn.execute(
+            "SELECT connection_id, chat_id, message_id, media_path FROM messages "
+            "WHERE media_path IS NOT NULL AND date < ? LIMIT ?",
+            (cutoff, limit),
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def clear_media_paths(self, rows):
+        """The file is gone; file_id stays, so a deleted message can still be resent by Telegram id."""
+        await self.conn.executemany(
+            "UPDATE messages SET media_path=NULL WHERE connection_id=? AND chat_id=? AND message_id=?",
+            [(r["connection_id"], r["chat_id"], r["message_id"]) for r in rows],
+        )
+        await self.conn.commit()
+
     async def counts(self) -> dict:
         out = {}
         for t in ("connections", "messages", "users", "payments"):

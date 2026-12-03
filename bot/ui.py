@@ -27,7 +27,7 @@ from .db import DB
 from .legal import OFFER_URL, terms_text
 from .logsetup import log_file, only_problems, read_tail
 from .safe import safe
-from .storage import disk_report, format_report
+from .storage import MEDIA_RETENTION_DAYS, cleanup_media, disk_report, format_report, human
 from .util import esc, fmt_date, fmt_short, fmt_ts, plural
 
 log = logging.getLogger("bot.ui")
@@ -63,6 +63,9 @@ HELP_TEXT = (
     "• бот видит только то, что пришло после подключения\n"
     "• работает в личных чатах (группы и секретные чаты недоступны)\n"
     "• файлы больше 20 МБ и таймерные медиа сохранить нельзя\n"
+    + (f"• фото и видео хранятся {MEDIA_RETENTION_DAYS} дн., текст сообщений — пока вы его не удалите\n"
+       if MEDIA_RETENTION_DAYS > 0 else "")
+    + 
     "• 🔕 игнорируемый чат не сохраняется и без уведомлений\n\n"
     f"<b>Оплата</b>\nПервые {TRIAL_DAYS} дня бесплатно, дальше подписка в ⭐ Telegram Stars. "
     "После окончания срока бот продолжает сохранять переписку, но уведомления и выгрузка "
@@ -604,6 +607,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
     kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
+    kb.button(text="🧹 Очистить старые медиа сейчас", callback_data="mcl")
     kb.button(text="📜 Логи: 300 строк", callback_data="lg:300")
     kb.button(text="⚠️ Логи: только ошибки", callback_data="lg:err")
     for f in friends:
@@ -732,6 +736,19 @@ async def refund_do(cb: CallbackQuery, bot: Bot, db: DB):
     )
     await safe(cb.answer, "Возврат выполнен")
     await payments_view(cb, db)
+
+
+@router.callback_query(F.data == "mcl")
+async def media_cleanup_now(cb: CallbackQuery, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    if MEDIA_RETENTION_DAYS <= 0:
+        await safe(cb.answer, "Автоочистка выключена (MEDIA_RETENTION_DAYS=0)", show_alert=True)
+        return
+    files, freed = await cleanup_media(db)
+    await safe(cb.answer, f"Удалено файлов: {files}, освобождено: {human(freed)}", show_alert=True)
+    await render_admin(cb, db)
 
 
 @router.callback_query(F.data == "adm")

@@ -1,7 +1,13 @@
 """Disk usage of the bot's data, shown in the admin panel."""
+import asyncio
+import logging
 import os
 import shutil
+import time
 from pathlib import Path
+
+log = logging.getLogger("bot.storage")
+MEDIA_RETENTION_DAYS = int(os.getenv("MEDIA_RETENTION_DAYS", "30") or 0)  # 0 = keep forever
 
 
 def _dir_size(path: Path) -> int:
@@ -49,8 +55,66 @@ def format_report(s: dict) -> str:
         f"🗄 Диск сервера: занято {human(s['disk_used'])} из {human(s['disk_total'])}, "
         f"свободно <b>{human(s['disk_free'])}</b>",
     ]
+    if MEDIA_RETENTION_DAYS > 0:
+        lines.append(f"🧹 Фото и видео хранятся {MEDIA_RETENTION_DAYS} дн., старше — удаляются автоматически")
     if s.get("quota"):
         left = max(0, s["quota"] - s["bot"])
         pct = 100 * s["bot"] / s["quota"]
         lines.append(f"📏 Лимит тарифа: {human(s['quota'])}, использовано {pct:.0f}%, осталось <b>{human(left)}</b>")
     return "\n".join(lines)
+
+
+def _remove_old_files(paths: list[str], media_dir: str, cutoff: int) -> tuple[int, int]:
+    """Delete the listed files plus any file in media_dir older than cutoff (orphans). Returns (files, bytes)."""
+    removed = freed = 0
+    for p in paths:
+        try:
+            size = os.path.getsize(p)
+            os.remove(p)
+            removed += 1
+            freed += size
+        except OSError:
+            pass
+    root = Path(media_dir)
+    if root.exists():
+        for dirpath, _, files in os.walk(root, topdown=False):
+            for f in files:
+                fp = Path(dirpath) / f
+                try:
+                    st = fp.stat()
+                    if st.st_mtime < cutoff:
+                        fp.unlink()
+                        removed += 1
+                        freed += st.st_size
+                except OSError:
+                    pass
+            if Path(dirpath) != root:
+                try:
+                    os.rmdir(dirpath)  # only succeeds for empty folders
+                except OSError:
+                    pass
+    return removed, freed
+
+
+async def cleanup_media(db, media_dir: str | None = None, days: int | None = None, now: int | None = None):
+    """Remove photos/videos older than the retention period. Message texts are kept."""
+    days = MEDIA_RETENTION_DAYS if days is None else days
+    if days <= 0:
+        return 0, 0
+    media_dir = media_dir or os.getenv("MEDIA_DIR", "data/media")
+    cutoff = (now or int(time.time())) - days * 86400
+    total_files = total_bytes = 0
+    while True:
+        rows = await db.old_media(cutoff)
+        removed, freed = await asyncio.to_thread(
+            _remove_old_files, [r["media_path"] for r in rows], media_dir, cutoff
+        )
+        total_files += removed
+        total_bytes += freed
+        if rows:
+            await db.clear_media_paths(rows)
+        if len(rows) < 5000:
+            break
+    if total_files:
+        log.info("media cleanup: removed %s files, freed %s (older than %s days)", total_files, human(total_bytes), days)
+    return total_files, total_bytes

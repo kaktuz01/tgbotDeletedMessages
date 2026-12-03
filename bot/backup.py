@@ -12,6 +12,7 @@ from aiogram import Bot
 from aiogram.types import FSInputFile
 
 from .billing import ADMINS, status
+from .storage import cleanup_media
 from .db import DB
 from .safe import safe
 from .util import get_tz
@@ -129,6 +130,7 @@ async def backup_loop(bot: Bot, db: DB):
                 if (await status(db, uid))[0]:
                     await send_backup(bot, db, uid)
             await full_backup_tick(bot, db)
+            await cleanup_media(db)
         except Exception:
             log.exception("backup loop error")
         await asyncio.sleep(3600)
