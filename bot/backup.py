@@ -11,7 +11,7 @@ from pathlib import Path
 from aiogram import Bot
 from aiogram.types import FSInputFile
 
-from .billing import status
+from .billing import ADMINS, status
 from .db import DB
 from .safe import safe
 from .util import get_tz
@@ -71,6 +71,56 @@ async def send_backup(bot: Bot, db: DB, user_id: int) -> bool:
     return False
 
 
+def _make_full_backup(db_path: str, out_dir: str) -> str:
+    tmp = Path(out_dir) / "full.db"
+    src = sqlite3.connect(db_path)
+    try:
+        src.execute("VACUUM INTO ?", (str(tmp),))
+    finally:
+        src.close()
+    out = Path(out_dir) / f"full_backup_{datetime.now(get_tz()):%Y%m%d_%H%M}.db.gz"
+    with open(tmp, "rb") as f_in, gzip.open(out, "wb") as f_out:
+        shutil.copyfileobj(f_in, f_out)
+    tmp.unlink()
+    return str(out)
+
+
+async def send_full_backup(bot: Bot, db: DB, chat_id: int) -> bool:
+    """The whole database (all users) for an admin. Media files are not included."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            path = await asyncio.to_thread(_make_full_backup, db.path, d)
+        except Exception:
+            log.exception("full backup failed")
+            return False
+        size = Path(path).stat().st_size
+        if size > TG_LIMIT:
+            await safe(bot.send_message, chat_id, "⚠️ Полный бэкап больше 49 МБ, Telegram его не примет. "
+                       "Скачайте data/bot.db через «Файлы» на хостинге.")
+            return False
+        c = await db.counts()
+        r = await safe(
+            bot.send_document, chat_id, FSInputFile(path),
+            caption=f"💾 Полный бэкап базы (все пользователи)\n"
+                    f"сообщений: {c['messages']}, подключений: {c['connections']}, платежей: {c['payments']}\n"
+                    "Медиафайлы не входят. Храните файл в надёжном месте: в нём чужая переписка.",
+        )
+    log.info("full backup to %s: %s (%s bytes)", chat_id, "sent" if r else "failed", size)
+    return r is not None
+
+
+async def full_backup_tick(bot: Bot, db: DB, now: int | None = None):
+    now = now or int(time.time())
+    last = int(await db.kv_get("last_full_backup", "0"))
+    if not ADMINS or now - last < 86400:
+        return
+    ok = False
+    for admin in ADMINS:
+        ok = await send_full_backup(bot, db, admin) or ok
+    if ok:
+        await db.kv_set("last_full_backup", now)
+
+
 async def backup_loop(bot: Bot, db: DB):
     await asyncio.sleep(60)
     while True:
@@ -78,6 +128,7 @@ async def backup_loop(bot: Bot, db: DB):
             for uid in await db.due_backups(int(time.time())):
                 if (await status(db, uid))[0]:
                     await send_backup(bot, db, uid)
+            await full_backup_tick(bot, db)
         except Exception:
             log.exception("backup loop error")
         await asyncio.sleep(3600)

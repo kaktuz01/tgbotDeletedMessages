@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import re
@@ -20,12 +21,13 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .backup import send_backup
-from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, TRIAL_DAYS, classify, describe, status
+from .backup import send_backup, send_full_backup
+from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, TRIAL_DAYS, classify, describe, status
 from .db import DB
 from .legal import OFFER_URL, terms_text
-from .logsetup import only_problems, read_tail
+from .logsetup import log_file, only_problems, read_tail
 from .safe import safe
+from .storage import disk_report, format_report
 from .util import esc, fmt_date, fmt_short, fmt_ts, plural
 
 log = logging.getLogger("bot.ui")
@@ -76,16 +78,22 @@ SETTING_LABELS = {
 }
 
 
-def main_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
+def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    layout = []
+    if not connected:
+        kb.button(text="🔌 Проверить подключение", callback_data="chk")
+        layout.append(1)
     kb.button(text="💬 Чаты", callback_data="c:0")
     kb.button(text="⚙️ Настройки", callback_data="s")
     kb.button(text="📦 Бэкап", callback_data="bk")
     kb.button(text="🆘 Помощь", callback_data="h")
     kb.button(text="💎 Подписка", callback_data="sub")
+    kb.button(text="🎁 Пригласить друга", callback_data="ref")
+    layout += [2, 2, 2]
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
-    layout = [2, 2, 1] + ([1] if OFFER_URL else [])
+        layout.append(1)
     if user_id in ADMINS:
         kb.button(text="👑 Админ", callback_data="adm")
         layout.append(1)
@@ -134,9 +142,27 @@ async def show(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup, alert: st
     await safe(cb.answer, alert)
 
 
+ONBOARDING = (
+    "🔌 <b>Подключение за 30 секунд</b>\n"
+    "1️⃣ Настройки Telegram → <i>Telegram для бизнеса</i> → <i>Чат-боты</i>\n"
+    "2️⃣ Найдите этого бота и выберите его\n"
+    "3️⃣ Разрешите доступ к сообщениям и сохраните\n"
+    f"⭐ Нужен Telegram Premium · первые {TRIAL_DAYS} дня бесплатно"
+)
+
+
+async def menu_markup(db: DB, user_id: int) -> InlineKeyboardMarkup:
+    return main_kb(user_id, await db.has_connection(user_id, enabled_only=True))
+
+
 async def start_text(db: DB, user_id: int) -> str:
     _, kind, until = await status(db, user_id)
-    text = START_TEXT.replace("{status}", describe(kind, until))
+    connected = await db.has_connection(user_id, enabled_only=True)
+    text = START_TEXT.replace("{status}", describe(kind, until) if connected else ONBOARDING)
+    if not connected:
+        ref = await db.referral_of(user_id)
+        if ref and not ref["rewarded"]:
+            text += f"\n\n🎁 <i>Вас пригласил друг: после подключения вы оба получите +{REF_BONUS_DAYS} дней.</i>"
     t = await db.ticket(user_id)
     if t and t["is_open"]:
         text += "\n\n✉️ <i>Открыто обращение в поддержку: ваши сообщения уходят туда. Завершить — «✅ Вопрос решён».</i>"
@@ -144,10 +170,28 @@ async def start_text(db: DB, user_id: int) -> str:
 
 
 @router.message(CommandStart(), F.chat.type == "private")
-async def start(msg: Message, db: DB, state: FSMContext | None = None):
+async def start(msg: Message, db: DB, state: FSMContext | None = None, command: CommandObject | None = None):
     if state is not None:
         await state.clear()  # /start always leaves the support dialog
-    await safe(msg.answer, await start_text(db, msg.from_user.id), reply_markup=main_kb(msg.from_user.id))
+    args = command.args if command else None
+    if args and args.startswith("ref_"):
+        await _apply_referral(db, msg.from_user.id, args[4:])
+    uid = msg.from_user.id
+    await safe(msg.answer, await start_text(db, uid), reply_markup=await menu_markup(db, uid))
+
+
+async def _apply_referral(db: DB, user_id: int, raw: str):
+    """Only a brand-new user (never connected, no access record) can be invited, and not by themselves."""
+    try:
+        referrer = int(raw)
+    except ValueError:
+        return
+    if referrer == user_id or await db.has_connection(user_id) or await db.get_access(user_id):
+        return
+    if not (await db.get_access(referrer) or await db.has_connection(referrer)):
+        return  # unknown referrer
+    if await db.set_referrer(user_id, referrer, int(time.time())):
+        log.info("referral: %s invited by %s", user_id, referrer)
 
 
 @router.callback_query(F.data == "noop")
@@ -157,7 +201,50 @@ async def noop(cb: CallbackQuery):
 
 @router.callback_query(F.data == "m")
 async def menu(cb: CallbackQuery, db: DB):
-    await show(cb, await start_text(db, cb.from_user.id), main_kb(cb.from_user.id))
+    await show(cb, await start_text(db, cb.from_user.id), await menu_markup(db, cb.from_user.id))
+
+
+@router.callback_query(F.data == "chk")
+async def check_connection(cb: CallbackQuery, db: DB):
+    uid = cb.from_user.id
+    if await db.has_connection(uid, enabled_only=True):
+        await show(cb, await start_text(db, uid), await menu_markup(db, uid), "✅ Бот подключён и работает!")
+    else:
+        await safe(
+            cb.answer,
+            "Пока не вижу подключения. Проверьте: Настройки → Telegram для бизнеса → Чат-боты → "
+            "выбран этот бот и разрешён доступ к сообщениям. Нужен Telegram Premium.",
+            show_alert=True,
+        )
+
+
+# ---------- referral program ----------
+
+@router.callback_query(F.data == "ref")
+async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
+    from urllib.parse import quote as urlquote
+
+    uid = cb.from_user.id
+    me = await bot.me()
+    link = f"https://t.me/{me.username}?start=ref_{uid}"
+    invited, rewarded = await db.ref_stats(uid)
+    share_text = (
+        "Бот сохраняет удалённые и изменённые сообщения в Telegram. "
+        f"По моей ссылке +{REF_BONUS_DAYS} дней бесплатно 👇"
+    )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📤 Поделиться ссылкой", url=f"https://t.me/share/url?url={urlquote(link)}&text={urlquote(share_text)}")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(1)
+    text = (
+        "🎁 <b>Пригласите друга</b>\n"
+        f"{LINE}\n"
+        f"Отправьте другу ссылку. Когда он подключит бота, <b>вы оба получите +{REF_BONUS_DAYS} дней</b> доступа.\n\n"
+        f"🔗 <code>{link}</code>\n\n"
+        f"👥 Перешли по ссылке: <b>{invited}</b> · подключили: <b>{rewarded}</b>\n"
+        f"🎉 Получено бонусов: <b>{rewarded * REF_BONUS_DAYS}</b> {plural(rewarded * REF_BONUS_DAYS, 'день', 'дня', 'дней')}"
+    )
+    await show(cb, text, kb.as_markup())
 
 
 @router.callback_query(F.data == "h")
@@ -281,6 +368,7 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
         kb.button(text=f"{'✅' if s[field] else '❌'} {label}", callback_data=f"t:{field}")
     n = len(await db.ignored_list(uid))
     kb.button(text=f"🚫 Игнорируемые чаты ({n})", callback_data="il")
+    kb.button(text="🗑 Удалить мои данные", callback_data="dlq")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     await show(
@@ -289,6 +377,54 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
         "📦 Бэкап приходит файлом раз в сутки и содержит только ваши данные.",
         kb.as_markup(),
         alert,
+    )
+
+
+@router.callback_query(F.data == "dlq")
+async def delete_data_ask(cb: CallbackQuery):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🗑 Да, удалить всё", callback_data="dly")
+    kb.button(text="◀ Отмена", callback_data="s")
+    kb.adjust(1)
+    await show(
+        cb,
+        "🗑 <b>Удалить мои данные?</b>\n"
+        f"{LINE}\n"
+        "Будут удалены <b>без возможности восстановления</b>:\n"
+        "• все сохранённые сообщения и медиафайлы\n"
+        "• история правок\n"
+        "• список игнорируемых чатов и настройки\n\n"
+        "Подписка и история оплат сохранятся.\n\n"
+        "⚠️ Пока бот подключён, он продолжит сохранять новые сообщения. Чтобы остановить, отключите его: "
+        "Настройки → Telegram для бизнеса → Чат-боты.",
+        kb.as_markup(),
+    )
+
+
+def _remove_files(paths: list[str]) -> int:
+    removed = 0
+    for p in paths:
+        try:
+            os.remove(p)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+@router.callback_query(F.data == "dly")
+async def delete_data_do(cb: CallbackQuery, db: DB):
+    uid = cb.from_user.id
+    n, paths = await db.delete_user_data(uid)
+    removed = await asyncio.to_thread(_remove_files, paths)
+    log.info("user %s deleted their data: %s messages, %s files", uid, n, removed)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🏠 Меню", callback_data="m")
+    await show(
+        cb,
+        "✅ <b>Данные удалены</b>\n"
+        f"Сообщений: {n} · файлов: {removed}",
+        kb.as_markup(),
     )
 
 
@@ -450,8 +586,16 @@ async def render_admin(cb: CallbackQuery, db: DB):
     st = await db.stats(int(time.time()))
     rating_n, rating_avg = await db.rating_stats()
     friends = await db.free_list()
+    try:
+        disk = format_report(await asyncio.to_thread(
+            disk_report, db.path, os.getenv("MEDIA_DIR", "data/media"), str(log_file().parent)
+        ))
+    except Exception:
+        log.exception("disk report failed")
+        disk = "💾 Место на диске: не удалось посчитать"
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
+    kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
     kb.button(text="📜 Логи: 300 строк", callback_data="lg:300")
     kb.button(text="⚠️ Логи: только ошибки", callback_data="lg:err")
     for f in friends:
@@ -466,11 +610,22 @@ async def render_admin(cb: CallbackQuery, db: DB):
         f"🤝 Друзей (бесплатно): <b>{st['friends']}</b>\n"
         f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')})\n"
         + (f"🏅 Оценка поддержки: <b>{rating_avg:.1f}</b>/5 ({rating_n} {plural(rating_n, 'оценка', 'оценки', 'оценок')})\n" if rating_n else "")
+        + "\n" + disk + "\n"
         + "\n<b>Друзья</b> (бесплатный доступ)"
         + ("\nНажмите на друга, чтобы снять доступ:" if friends else "\nПока никого.")
         + "\n\nКоманды: /addfriend @ник · /delfriend @ник · /friends"
     )
     await show(cb, text, kb.as_markup())
+
+
+@router.callback_query(F.data == "fbk")
+async def full_backup_now(cb: CallbackQuery, bot: Bot, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await safe(cb.answer, "Готовлю полный бэкап…")
+    if not await send_full_backup(bot, db, cb.from_user.id):
+        await safe(bot.send_message, cb.from_user.id, "⚠️ Не удалось сделать полный бэкап, подробности в логах.")
 
 
 @router.callback_query(F.data == "adm")

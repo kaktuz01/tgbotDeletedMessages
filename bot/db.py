@@ -104,6 +104,17 @@ CREATE TABLE IF NOT EXISTS support_ratings (
 );
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS referrals (
+    user_id INTEGER PRIMARY KEY,       -- the invited user
+    referrer_id INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    rewarded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals (referrer_id);
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
 
 
@@ -127,6 +138,8 @@ class DB:
             ("rating_pending", "INTEGER NOT NULL DEFAULT 0"),
         ):
             await self._ensure_column("support_tickets", col, ddl)
+        await self._ensure_column("access", "remind_until", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("access", "remind_stage", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
 
     async def _ensure_column(self, table: str, column: str, ddl: str):
@@ -286,6 +299,106 @@ class DB:
         ) as c:
             r = await c.fetchone()
         return r["user_id"] if r else None
+
+    # ---- key/value ----
+
+    async def kv_get(self, key, default=None):
+        async with self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)) as c:
+            r = await c.fetchone()
+        return r["value"] if r else default
+
+    async def kv_set(self, key, value):
+        await self.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, str(value)))
+        await self.conn.commit()
+
+    # ---- connections / onboarding ----
+
+    async def has_connection(self, user_id, enabled_only: bool = False) -> bool:
+        q = "SELECT 1 FROM connections WHERE user_id=?" + (" AND is_enabled=1" if enabled_only else "")
+        async with self.conn.execute(q, (user_id,)) as c:
+            return await c.fetchone() is not None
+
+    # ---- referrals ----
+
+    async def set_referrer(self, user_id, referrer_id, ts) -> bool:
+        """Remember who invited a brand-new user (first referrer wins)."""
+        cur = await self.conn.execute(
+            "INSERT OR IGNORE INTO referrals (user_id, referrer_id, created) VALUES (?,?,?)",
+            (user_id, referrer_id, ts),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def take_referral_reward(self, user_id):
+        """Mark the invitation as rewarded once; returns the referrer id or None."""
+        async with self.conn.execute(
+            "SELECT referrer_id FROM referrals WHERE user_id=? AND rewarded=0", (user_id,)
+        ) as c:
+            r = await c.fetchone()
+        if not r:
+            return None
+        cur = await self.conn.execute(
+            "UPDATE referrals SET rewarded=1 WHERE user_id=? AND rewarded=0", (user_id,)
+        )
+        await self.conn.commit()
+        return r["referrer_id"] if cur.rowcount else None
+
+    async def referral_of(self, user_id):
+        async with self.conn.execute("SELECT * FROM referrals WHERE user_id=?", (user_id,)) as c:
+            r = await c.fetchone()
+        return dict(r) if r else None
+
+    async def ref_stats(self, referrer_id):
+        async with self.conn.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(rewarded),0) done FROM referrals WHERE referrer_id=?",
+            (referrer_id,),
+        ) as c:
+            r = await c.fetchone()
+        return r["n"], r["done"]
+
+    async def add_bonus_days(self, user_id, days, now) -> int:
+        """Bonus access on top of whatever the user already has (trial or paid)."""
+        await self.conn.execute("INSERT OR IGNORE INTO access (user_id) VALUES (?)", (user_id,))
+        await self.conn.execute(
+            "UPDATE access SET paid_until = MAX(?, paid_until, trial_until) + ? WHERE user_id=?",
+            (now, days * 86400, user_id),
+        )
+        await self.conn.commit()
+        return (await self.get_access(user_id))["paid_until"]
+
+    # ---- reminders ----
+
+    async def reminder_candidates(self):
+        async with self.conn.execute(
+            "SELECT a.*, (SELECT c.user_chat_id FROM connections c WHERE c.user_id=a.user_id "
+            "AND c.is_enabled=1 LIMIT 1) AS chat_id FROM access a"
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def set_reminded(self, user_id, until, stage):
+        await self.conn.execute(
+            "UPDATE access SET remind_until=?, remind_stage=? WHERE user_id=?", (until, stage, user_id)
+        )
+        await self.conn.commit()
+
+    # ---- "delete my data" ----
+
+    async def delete_user_data(self, user_id) -> tuple[int, list[str]]:
+        """Remove the stored correspondence of a user. Subscription and payments are kept."""
+        mine = "(SELECT id FROM connections WHERE user_id=?)"
+        async with self.conn.execute(
+            f"SELECT media_path FROM messages WHERE connection_id IN {mine} AND media_path IS NOT NULL",
+            (user_id,),
+        ) as c:
+            paths = [r["media_path"] for r in await c.fetchall()]
+        cur = await self.conn.execute(f"DELETE FROM messages WHERE connection_id IN {mine}", (user_id,))
+        n = cur.rowcount
+        await self.conn.execute(f"DELETE FROM edits WHERE connection_id IN {mine}", (user_id,))
+        await self.conn.execute("DELETE FROM ignored WHERE user_id=?", (user_id,))
+        await self.conn.execute("DELETE FROM settings WHERE user_id=?", (user_id,))
+        await self.conn.execute("DELETE FROM support_map WHERE user_id=?", (user_id,))
+        await self.conn.commit()
+        return n, paths
 
     async def counts(self) -> dict:
         out = {}

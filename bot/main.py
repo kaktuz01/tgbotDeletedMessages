@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -20,7 +21,8 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from .backup import backup_loop
-from .billing import ADMINS, TRIAL_DAYS, describe, status
+from .reminders import reminder_loop
+from .billing import ADMINS, REF_BONUS_DAYS, TRIAL_DAYS, describe, status
 from .db import DB
 from .legal import OFFER_URL
 from .logsetup import log_startup, setup_logging
@@ -28,7 +30,7 @@ from .safe import safe
 from .ui import quick_ignore_kb, sub_kb
 from .ui import register_middlewares
 from .ui import router as ui_router
-from .util import esc, fmt_ts, full_name, quote
+from .util import esc, fmt_date, fmt_ts, full_name, quote
 
 load_dotenv()
 log = logging.getLogger("bot")
@@ -111,7 +113,9 @@ async def store(bot: Bot, db: DB, msg: Message):
         return
     if old and old["media_file_id"] == file_id and old["media_path"] and Path(old["media_path"]).exists():
         return  # already downloaded (e.g. text edit of a media message)
-    dest = MEDIA_DIR / str(chat_id) / f"{mid}{ext}"
+    # per-connection folder: two users chatting with the same person must not overwrite each other's files
+    owner_dir = re.sub(r"[^A-Za-z0-9_-]", "_", cid or "unknown")[:64]
+    dest = MEDIA_DIR / owner_dir / str(chat_id) / f"{mid}{ext}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     task = asyncio.create_task(download_media(bot, db, (cid, chat_id, mid), file_id, dest))
     _bg_tasks.add(task)
@@ -137,16 +141,37 @@ async def on_connection(conn: BusinessConnection, bot: Bot, db: DB):
     await db.upsert_connection(conn.id, conn.user.id, conn.user_chat_id, conn.is_enabled)
     if conn.is_enabled:
         await db.start_trial(conn.user.id, TRIAL_DAYS, int(time.time()))
+        bonus = await reward_referral(bot, db, conn.user.id)
         _, kind, until = await status(db, conn.user.id)
         text = (
             "✅ <b>Бот подключён!</b>\n"
             "Теперь я сохраняю переписку и пришлю всё, что удалят или изменят.\n\n"
             f"{describe(kind, until)}\n"
-            "Меню, история и настройки — /start"
+            + (f"🎉 Бонус за приглашение: +{REF_BONUS_DAYS} дней\n" if bonus else "")
+            + "Меню, история и настройки — /start"
         )
     else:
         text = "⛔ Бот отключён от вашего аккаунта."
     await safe(bot.send_message, conn.user_chat_id, text)
+
+
+
+
+async def reward_referral(bot: Bot, db: DB, user_id: int) -> bool:
+    """The invited user connected the bot: +N days to both, once."""
+    referrer = await db.take_referral_reward(user_id)
+    if referrer is None:
+        return False
+    now = int(time.time())
+    await db.add_bonus_days(user_id, REF_BONUS_DAYS, now)
+    until = await db.add_bonus_days(referrer, REF_BONUS_DAYS, now)
+    await safe(
+        bot.send_message, referrer,
+        f"🎉 <b>Ваш друг подключил бота!</b>\nВам начислено +{REF_BONUS_DAYS} дней, доступ до {fmt_date(until)}. "
+        "Спасибо, что рассказываете о боте 🙌",
+    )
+    log.info("referral reward: %s invited %s, +%s days each", referrer, user_id, REF_BONUS_DAYS)
+    return True
 
 
 async def nudge(bot: Bot, db: DB, conn, hidden: int):
@@ -327,10 +352,12 @@ async def main():
             scope=BotCommandScopeChat(chat_id=admin),
         )
     task = asyncio.create_task(backup_loop(bot, db))
+    task2 = asyncio.create_task(reminder_loop(bot, db))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         task.cancel()
+        task2.cancel()
         await db.close()
 
 
