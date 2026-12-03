@@ -22,7 +22,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from .backup import send_backup, send_full_backup
-from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, TRIAL_DAYS, classify, describe, status
+from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TEXT, TRIAL_DAYS, classify, describe, status
 from .db import DB
 from .legal import OFFER_URL, terms_text
 from .logsetup import log_file, only_problems, read_tail
@@ -162,7 +162,7 @@ async def start_text(db: DB, user_id: int) -> str:
     if not connected:
         ref = await db.referral_of(user_id)
         if ref and not ref["rewarded"]:
-            text += f"\n\n🎁 <i>Вас пригласил друг: после подключения вы оба получите +{REF_BONUS_DAYS} дней.</i>"
+            text += f"\n\n🎁 <i>Вас пригласил друг: после подключения вы оба получите +{REF_DAYS_TEXT}.</i>"
     t = await db.ticket(user_id)
     if t and t["is_open"]:
         text += "\n\n✉️ <i>Открыто обращение в поддержку: ваши сообщения уходят туда. Завершить — «✅ Вопрос решён».</i>"
@@ -230,7 +230,7 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
     invited, rewarded = await db.ref_stats(uid)
     share_text = (
         "Бот сохраняет удалённые и изменённые сообщения в Telegram. "
-        f"По моей ссылке +{REF_BONUS_DAYS} дней бесплатно 👇"
+        f"По моей ссылке +{REF_DAYS_TEXT} бесплатно 👇"
     )
     kb = InlineKeyboardBuilder()
     kb.button(text="📤 Поделиться ссылкой", url=f"https://t.me/share/url?url={urlquote(link)}&text={urlquote(share_text)}")
@@ -239,7 +239,7 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
     text = (
         "🎁 <b>Пригласите друга</b>\n"
         f"{LINE}\n"
-        f"Отправьте другу ссылку. Когда он подключит бота, <b>вы оба получите +{REF_BONUS_DAYS} дней</b> доступа.\n\n"
+        f"Отправьте другу ссылку. Когда он подключит бота, <b>вы оба получите +{REF_DAYS_TEXT}</b> доступа.\n\n"
         f"🔗 <code>{link}</code>\n\n"
         f"👥 Перешли по ссылке: <b>{invited}</b> · подключили: <b>{rewarded}</b>\n"
         f"🎉 Получено бонусов: <b>{rewarded * REF_BONUS_DAYS}</b> {plural(rewarded * REF_BONUS_DAYS, 'день', 'дня', 'дней')}"

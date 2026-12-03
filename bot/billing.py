@@ -3,11 +3,13 @@ import time
 from datetime import datetime
 
 from .db import DB
+from .util import plural
 
 DAY = 86400
 PRICE_STARS = int(os.getenv("PRICE_STARS", "30"))
 TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
-REF_BONUS_DAYS = int(os.getenv("REF_BONUS_DAYS", "7"))
+REF_BONUS_DAYS = int(os.getenv("REF_BONUS_DAYS", "3"))
+REF_DAYS_TEXT = f"{REF_BONUS_DAYS} {plural(REF_BONUS_DAYS, 'день', 'дня', 'дней')}"  # "3 дня"
 PLAN_DAYS = int(os.getenv("PLAN_DAYS", "30"))
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 

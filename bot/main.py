@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 
 from .backup import backup_loop
 from .reminders import reminder_loop
-from .billing import ADMINS, REF_BONUS_DAYS, TRIAL_DAYS, describe, status
+from .billing import ADMINS, REF_BONUS_DAYS, REF_DAYS_TEXT, TRIAL_DAYS, describe, status
 from .db import DB
 from .legal import OFFER_URL
 from .logsetup import log_startup, setup_logging
@@ -147,7 +147,7 @@ async def on_connection(conn: BusinessConnection, bot: Bot, db: DB):
             "✅ <b>Бот подключён!</b>\n"
             "Теперь я сохраняю переписку и пришлю всё, что удалят или изменят.\n\n"
             f"{describe(kind, until)}\n"
-            + (f"🎉 Бонус за приглашение: +{REF_BONUS_DAYS} дней\n" if bonus else "")
+            + (f"🎉 Бонус за приглашение: +{REF_DAYS_TEXT}\n" if bonus else "")
             + "Меню, история и настройки — /start"
         )
     else:
@@ -167,7 +167,7 @@ async def reward_referral(bot: Bot, db: DB, user_id: int) -> bool:
     until = await db.add_bonus_days(referrer, REF_BONUS_DAYS, now)
     await safe(
         bot.send_message, referrer,
-        f"🎉 <b>Ваш друг подключил бота!</b>\nВам начислено +{REF_BONUS_DAYS} дней, доступ до {fmt_date(until)}. "
+        f"🎉 <b>Ваш друг подключил бота!</b>\nВам начислено +{REF_DAYS_TEXT}, доступ до {fmt_date(until)}. "
         "Спасибо, что рассказываете о боте 🙌",
     )
     log.info("referral reward: %s invited %s, +%s days each", referrer, user_id, REF_BONUS_DAYS)

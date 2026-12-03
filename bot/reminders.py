@@ -6,7 +6,7 @@ import time
 from aiogram import Bot
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .billing import PLAN_DAYS, PRICE_STARS, classify
+from .billing import PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TEXT, classify
 from .db import DB
 from .safe import safe
 from .util import fmt_date, plural
@@ -18,7 +18,7 @@ DAY = 86400
 def _kb():
     kb = InlineKeyboardBuilder()
     kb.button(text=f"⭐ Продлить на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐", callback_data="pay")
-    kb.button(text="🎁 Пригласить друга (+7 дней)", callback_data="ref")
+    kb.button(text=f"🎁 Пригласить друга (+{REF_DAYS_TEXT})", callback_data="ref")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -30,7 +30,7 @@ def _text(kind: str, until: int, now: int) -> str:
         return (
             f"🎁 <b>Пробный период закончится {when}</b>\n"
             "Чтобы не пропустить удалённые сообщения, оформите подписку "
-            f"— {PRICE_STARS} ⭐ за {PLAN_DAYS} дней. Или пригласите друга, и вы оба получите +7 дней."
+            f"— {PRICE_STARS} ⭐ за {PLAN_DAYS} дней. Или пригласите друга, и вы оба получите +{REF_DAYS_TEXT}."
         )
     return (
         f"⏳ <b>Подписка закончится {when}</b>\n"
