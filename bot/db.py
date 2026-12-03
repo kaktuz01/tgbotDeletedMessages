@@ -86,6 +86,19 @@ CREATE TABLE IF NOT EXISTS support_map (
 );
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS support_tickets (
+    user_id INTEGER PRIMARY KEY,
+    is_open INTEGER NOT NULL DEFAULT 0,
+    thread_id INTEGER,
+    prompt_msg_id INTEGER,
+    notified INTEGER NOT NULL DEFAULT 0,
+    was_closed INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_thread ON support_tickets (thread_id);
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
 
 
@@ -172,6 +185,57 @@ class DB:
         async with self.conn.execute(
             "SELECT user_id FROM support_map WHERE admin_chat_id=? AND admin_msg_id=?",
             (admin_chat_id, admin_msg_id),
+        ) as c:
+            r = await c.fetchone()
+        return r["user_id"] if r else None
+
+    # ---- support tickets ----
+
+    async def ticket(self, user_id):
+        async with self.conn.execute("SELECT * FROM support_tickets WHERE user_id=?", (user_id,)) as c:
+            r = await c.fetchone()
+        return dict(r) if r else None
+
+    async def ticket_open(self, user_id, ts, keep_thread: bool = False):
+        """Open (or keep open) the user's ticket. A ticket opened anew re-sends the staff card."""
+        await self.conn.execute("INSERT OR IGNORE INTO support_tickets (user_id) VALUES (?)", (user_id,))
+        if not keep_thread:
+            await self.conn.execute(
+                "UPDATE support_tickets SET notified=0 WHERE user_id=? AND is_open=0", (user_id,)
+            )
+        await self.conn.execute(
+            "UPDATE support_tickets SET is_open=1, updated=? WHERE user_id=?", (ts, user_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_close(self, user_id, ts):
+        await self.conn.execute(
+            "UPDATE support_tickets SET is_open=0, was_closed=1, prompt_msg_id=NULL, updated=? WHERE user_id=?",
+            (ts, user_id),
+        )
+        await self.conn.commit()
+
+    async def ticket_set_prompt(self, user_id, msg_id):
+        await self.conn.execute("UPDATE support_tickets SET prompt_msg_id=? WHERE user_id=?", (msg_id, user_id))
+        await self.conn.commit()
+
+    async def ticket_set_thread(self, user_id, thread_id):
+        await self.conn.execute("INSERT OR IGNORE INTO support_tickets (user_id) VALUES (?)", (user_id,))
+        await self.conn.execute(
+            "UPDATE support_tickets SET thread_id=?, was_closed=0 WHERE user_id=?", (thread_id, user_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_mark_seen(self, user_id):
+        """Staff got this ticket: no new card needed, topic is open again."""
+        await self.conn.execute(
+            "UPDATE support_tickets SET notified=1, was_closed=0 WHERE user_id=?", (user_id,)
+        )
+        await self.conn.commit()
+
+    async def user_by_thread(self, thread_id):
+        async with self.conn.execute(
+            "SELECT user_id FROM support_tickets WHERE thread_id=?", (thread_id,)
         ) as c:
             r = await c.fetchone()
         return r["user_id"] if r else None

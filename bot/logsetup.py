@@ -85,6 +85,9 @@ async def log_startup(bot, db: DB, media_dir) -> None:
     elif missing_settings():
         log.warning("terms: not set %s - payment providers require seller details and an offer link",
                     ", ".join(missing_settings()))
+    from .ui import SUPPORT_CHAT_ID, support_mode  # local import: ui imports this module
+
+    log.info("support: mode=%s%s", support_mode(), f" chat={SUPPORT_CHAT_ID}" if SUPPORT_CHAT_ID else "")
     c = await db.counts()
     log.info(
         "db: connections=%s messages=%s users=%s payments=%s",

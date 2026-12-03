@@ -5,7 +5,7 @@ from datetime import datetime
 from .db import DB
 
 DAY = 86400
-PRICE_STARS = int(os.getenv("PRICE_STARS", "50"))
+PRICE_STARS = int(os.getenv("PRICE_STARS", "30"))
 TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
 PLAN_DAYS = int(os.getenv("PLAN_DAYS", "30"))
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
