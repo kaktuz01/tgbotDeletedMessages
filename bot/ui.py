@@ -599,6 +599,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     import time
 
     st = await db.stats(int(time.time()))
+    refunds_note = f", возвратов: {st['refunds']}" if st["refunds"] else ""
     rating_n, rating_avg = await db.rating_stats()
     friends = await db.free_list()
     try:
@@ -626,7 +627,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
         f"🎁 На пробном периоде: <b>{st['trial']}</b>\n"
         f"💎 С активной подпиской: <b>{st['paid']}</b>\n"
         f"🤝 Друзей (бесплатно): <b>{st['friends']}</b>\n"
-        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')}{f", возвратов: {st['refunds']}" if st['refunds'] else ""})\n"
+        f"⭐ Получено звёзд: <b>{st['stars']}</b> ({st['payments']} {plural(st['payments'], 'платёж', 'платежа', 'платежей')}{refunds_note})\n"
         + (f"🏅 Оценка поддержки: <b>{rating_avg:.1f}</b>/5 ({rating_n} {plural(rating_n, 'оценка', 'оценки', 'оценок')})\n" if rating_n else "")
         + "\n" + disk + "\n"
         + "\n<b>Друзья</b> (бесплатный доступ)"
