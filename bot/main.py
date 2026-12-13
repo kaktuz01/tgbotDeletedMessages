@@ -197,6 +197,70 @@ async def on_business_message(msg: Message, bot: Bot, db: DB):
     if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
         return
     await store(bot, db, msg)
+    try:
+        await capture_reply_media(bot, db, msg, conn)
+    except Exception:
+        log.exception("failed to save media from a reply")
+
+
+async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
+    """The owner replied to a message with media: save that media and send it to the owner.
+
+    This is the way to keep view-once photos/videos: Telegram does not hand them to the bot
+    directly, but a reply carries the original message (with its file) in reply_to_message.
+    """
+    r = msg.reply_to_message
+    owner = conn["user_id"]
+    if r is None or msg.from_user is None or msg.from_user.id != owner:
+        return False
+    if r.from_user is not None and r.from_user.id == owner:
+        return False  # replying to own message
+    kind, file_id, ext, size = extract_media(r)
+    if not file_id:
+        return False
+    cid, chat_id, mid = msg.business_connection_id, msg.chat.id, r.message_id
+    row = await db.get_message(cid, chat_id, mid)
+    if row and row["media_file_id"] and row["media_path"] and Path(row["media_path"]).exists():
+        return False  # an ordinary media message that is already saved
+    await db.save_message(
+        connection_id=cid, chat_id=chat_id, message_id=mid,
+        chat_name=msg.chat.full_name or msg.chat.title or str(chat_id),
+        from_id=r.from_user.id if r.from_user else None,
+        from_name=full_name(r.from_user),
+        date=int(r.date.timestamp()) if r.date else int(time.time()),
+        text=r.caption or (row["text"] if row else None),
+        media_kind=kind, media_path=None, media_file_id=file_id,
+    )
+    path = None
+    if not (size and size > DOWNLOAD_LIMIT):
+        owner_dir = re.sub(r"[^A-Za-z0-9_-]", "_", cid or "unknown")[:64]
+        dest = MEDIA_DIR / owner_dir / str(chat_id) / f"{mid}{ext}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await bot.download(file_id, destination=dest, timeout=60)
+            path = str(dest)
+            await db.set_media_path(cid, chat_id, mid, path)
+        except Exception as e:
+            log.warning("reply media download failed: %s", e)
+    log.info("saved media from a reply: chat=%s msg=%s kind=%s file=%s", chat_id, mid, kind, bool(path))
+    if not (await status(db, owner))[0]:
+        await nudge(bot, db, conn, 1)
+        return True
+    src = FSInputFile(path) if path else file_id
+    header = (
+        "🔥 <b>Медиа сохранено</b>\n"
+        f"✍️ Автор: {esc(full_name(r.from_user))}\n"
+        f"🕒 Отправлено: {fmt_ts(int(r.date.timestamp())) if r.date else '—'}"
+    )
+    sender = getattr(bot, MEDIA[kind])
+    if kind in ("video_note", "sticker"):
+        await safe(bot.send_message, conn["user_chat_id"], header)
+        await safe(sender, conn["user_chat_id"], src)
+    else:
+        sent = await safe(sender, conn["user_chat_id"], src, caption=header)
+        if sent is None and path is None:
+            await safe(bot.send_message, conn["user_chat_id"], header + "\n⚠️ Telegram не отдал файл.")
+    return True
 
 
 @router.edited_business_message()
