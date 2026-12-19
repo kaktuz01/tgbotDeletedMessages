@@ -20,6 +20,7 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
+from . import achievements as ach
 from .backup import backup_loop
 from .channel import channel_loop
 from .reminders import reminder_loop
@@ -142,6 +143,7 @@ async def on_connection(conn: BusinessConnection, bot: Bot, db: DB):
     await db.upsert_connection(conn.id, conn.user.id, conn.user_chat_id, conn.is_enabled)
     if conn.is_enabled:
         await db.start_trial(conn.user.id, TRIAL_DAYS, int(time.time()))
+        ach.request_check(bot, db, conn.user.id)
         bonus = await reward_referral(bot, db, conn.user.id)
         _, kind, until = await status(db, conn.user.id)
         text = (
@@ -166,6 +168,7 @@ async def reward_referral(bot: Bot, db: DB, user_id: int) -> bool:
     now = int(time.time())
     await db.add_bonus_days(user_id, REF_BONUS_DAYS, now)
     until = await db.add_bonus_days(referrer, REF_BONUS_DAYS, now)
+    ach.request_check(bot, db, referrer)
     await safe(
         bot.send_message, referrer,
         f"🎉 <b>Ваш друг подключил бота!</b>\nВам начислено +{REF_DAYS_TEXT}, доступ до {fmt_date(until)}. "
@@ -198,6 +201,7 @@ async def on_business_message(msg: Message, bot: Bot, db: DB):
     if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
         return
     await store(bot, db, msg)
+    ach.request_check(bot, db, conn["user_id"])
     try:
         await capture_reply_media(bot, db, msg, conn)
     except Exception:
@@ -290,6 +294,7 @@ async def on_edited(msg: Message, bot: Bot, db: DB):
                     reply_markup=quick_ignore_kb(msg.chat.id, False),
                 )
     await store(bot, db, msg)
+    ach.request_check(bot, db, conn["user_id"])
 
 
 async def notify_deleted(bot: Bot, owner: int, row):
@@ -333,6 +338,10 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
         log.info("  skipped: chat is ignored")
         return
     await db.mark_deleted(cid, event.chat.id, event.message_ids)
+    now_ts = int(time.time())
+    deleted_rows = [await db.get_message(cid, event.chat.id, mid) for mid in event.message_ids]
+    await ach.on_deletion(db, conn["user_id"], deleted_rows, now_ts)
+    ach.request_check(bot, db, conn["user_id"])
     s = await db.get_settings(conn["user_id"])
     if not s["notify_deleted"]:
         log.info("  skipped: deletion notifications are off")
@@ -421,12 +430,14 @@ async def main():
     task = asyncio.create_task(backup_loop(bot, db))
     task2 = asyncio.create_task(reminder_loop(bot, db))
     task3 = asyncio.create_task(channel_loop(bot, db))
+    task4 = asyncio.create_task(ach.achievements_loop(bot, db))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         task.cancel()
         task2.cancel()
         task3.cancel()
+        task4.cancel()
         await db.close()
 
 

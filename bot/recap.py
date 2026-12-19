@@ -174,7 +174,8 @@ def _panel(img: Image.Image, box, radius=34, fill=(255, 255, 255, 22), outline=(
 def _gradient_text(img: Image.Image, xy, text, font, c1=(196, 181, 253), c2=(103, 232, 249)):
     """Text filled with a horizontal gradient (like the brand headline)."""
     d = ImageDraw.Draw(img)
-    bbox = d.textbbox(xy, text, font=font)
+    xy = (int(xy[0]), int(xy[1]))
+    bbox = tuple(int(v) for v in d.textbbox(xy, text, font=font))
     w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
     if w <= 0 or h <= 0:
         return

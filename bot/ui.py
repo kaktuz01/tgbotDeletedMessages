@@ -23,6 +23,7 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from . import achievements as ach
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
 from .channel import enabled as channel_enabled
@@ -107,7 +108,9 @@ def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboar
     kb.button(text="🆘 Помощь", callback_data="h")
     kb.button(text="💎 Подписка", callback_data="sub")
     kb.button(text="🎁 Пригласить друга", callback_data="ref")
-    layout += [2, 2, 2]
+    kb.button(text="🏆 Ачивки", callback_data="ach")
+    kb.button(text="🏅 Топ", callback_data="top")
+    layout += [2, 2, 2, 2]
     year = recap_year()
     if year:  # December and January
         kb.button(text=f"🎉 Итоги {year}", callback_data="yr")
@@ -293,6 +296,9 @@ async def _send_recap(cb: CallbackQuery, bot: Bot, db: DB, chat_id: int | None):
             reply_markup=kb.as_markup(),
         )
     log.info("year recap for %s (chat=%s): %s messages", uid, chat_id, stats["total"])
+    await ach.record(bot, db, uid, "recap")
+    if year == 2026:
+        await ach.record(bot, db, uid, "recap2026")
 
 
 @router.callback_query(F.data == "yr")
@@ -326,6 +332,161 @@ async def recap_chat(cb: CallbackQuery, bot: Bot, db: DB):
         await safe(cb.answer)
         return
     await _send_recap(cb, bot, db, chat_id)
+
+
+# ---------- achievements & anonymous top ----------
+
+class NickState(StatesGroup):
+    wait = State()
+
+
+async def _ach_access(cb: CallbackQuery, db: DB) -> bool:
+    active, kind, _ = await status(db, cb.from_user.id)
+    if active and ach.has_access_kind(kind):
+        return True
+    await render_sub(cb, db, "🔒 Ачивки и топ доступны с подпиской")
+    return False
+
+
+def _ach_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🖼 Моя карточка", callback_data="achc")
+    kb.button(text="🏅 Топ", callback_data="top")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(2, 1)
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "ach")
+async def achievements_view(cb: CallbackQuery, db: DB):
+    if not await _ach_access(cb, db):
+        return
+    p = await ach.progress_rows(db, cb.from_user.id)
+    await show(cb, ach.progress_text(p), _ach_kb())
+
+
+@router.callback_query(F.data == "achc")
+async def achievements_card(cb: CallbackQuery, bot: Bot, db: DB):
+    if not await _ach_access(cb, db):
+        return
+    if _recap_busy(cb.from_user.id):
+        await safe(cb.answer, "Секунду, карточка уже готовится…")
+        return
+    await safe(cb.answer, "Рисую карточку…")
+    p = await ach.progress_rows(db, cb.from_user.id)
+    me = await bot.me()
+    png = await asyncio.to_thread(ach.render_profile_card, p, me.username)
+    if isinstance(cb.message, Message):
+        await safe(cb.message.answer_photo, BufferedInputFile(png, filename="achievements.png"),
+                   caption=f"🏆 Мои ачивки: {p['opened']} из {p['total']}\nПерешлите друзьям 😉", reply_markup=_ach_kb())
+
+
+async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
+    uid = cb.from_user.id
+    board = await db.top_board()
+    nick = await db.top_nick(uid)
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, r in enumerate(board[:10]):
+        mark = medals[i] if i < 3 else f"{i + 1}."
+        me = " ← вы" if r["user_id"] == uid else ""
+        lines.append(f"{mark} {esc(r['nick'])} — <b>{r['pts']}</b>{me}")
+    kb = InlineKeyboardBuilder()
+    if nick:
+        place = next((i + 1 for i, r in enumerate(board) if r["user_id"] == uid), None)
+        pts = next((r["pts"] for r in board if r["user_id"] == uid), 0)
+        you = f"\n\nВы: <b>{place}-е место</b> · {pts} {plural(pts, 'ачивка', 'ачивки', 'ачивок')} · ник «{esc(nick)}»"
+        kb.button(text="✏️ Сменить ник", callback_data="topj")
+        kb.button(text="🚪 Выйти из топа", callback_data="topl")
+    else:
+        you = ("\n\nВы пока не в топе. Участие анонимное: видны только ваш ник и число ачивок.")
+        kb.button(text="🏅 Участвовать", callback_data="topj")
+    kb.button(text="🏆 Мои ачивки", callback_data="ach")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(1)
+    text = (f"🏅 <b>Топ Сейвика</b>\n{LINE}\n" + ("\n".join(lines) if lines else "Пока никого — станьте первым!")
+            + you + "\n\n<i>Очки = число открытых ачивок (каждая ступень считается). При равенстве выше тот, кто набрал раньше.</i>")
+    await show(cb, text, kb.as_markup(), alert)
+
+
+@router.callback_query(F.data == "top")
+async def top_view(cb: CallbackQuery, db: DB):
+    if not await _ach_access(cb, db):
+        return
+    await _render_top(cb, db)
+
+
+@router.callback_query(F.data == "topj")
+async def top_join_ask(cb: CallbackQuery, db: DB, state: FSMContext):
+    if not await _ach_access(cb, db):
+        return
+    await state.set_state(NickState.wait)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✖️ Отмена", callback_data="topx")
+    if isinstance(cb.message, Message):
+        await safe(cb.message.answer, "🏅 Придумайте ник для топа (3–16 символов: буквы, цифры, пробел, _ . -).\n"
+                   "Без ссылок, @ и грубых слов.", reply_markup=kb.as_markup())
+    await safe(cb.answer)
+
+
+@router.callback_query(F.data == "topx")
+async def top_join_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if isinstance(cb.message, Message):
+        await safe(cb.message.delete)
+    await safe(cb.answer)
+
+
+@router.message(StateFilter(NickState.wait), F.chat.type == "private")
+async def top_join_nick(msg: Message, db: DB, state: FSMContext):
+    text = (msg.text or "").strip()
+    if not text or text.startswith("/"):
+        await state.clear()
+        raise SkipHandler()
+    err = ach.nick_error(text)
+    if err:
+        await safe(msg.reply, f"⚠️ Не подходит: {err}. Попробуйте другой ник.")
+        return
+    if not await db.top_join(msg.from_user.id, text, int(time.time())):
+        await safe(msg.reply, "⚠️ Такой ник уже занят. Попробуйте другой.")
+        return
+    await state.clear()
+    log.info("top: %s joined as %r", msg.from_user.id, text)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🏅 Открыть топ", callback_data="top")
+    await safe(msg.answer, f"✅ Вы в топе под ником «{esc(text)}»", reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data == "topl")
+async def top_leave(cb: CallbackQuery, db: DB):
+    await db.top_leave(cb.from_user.id)
+    await _render_top(cb, db, "Вы вышли из топа")
+
+
+@router.callback_query(F.data.startswith("nk"))
+async def nick_moderation(cb: CallbackQuery, bot: Bot, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    alert = None
+    if cb.data.startswith("nkr:"):
+        uid = int(cb.data[4:])
+        nick = await db.top_nick(uid)
+        if await db.top_leave(uid):
+            alert = f"Ник «{nick}» удалён"
+            log.info("top: admin %s removed nick %r of %s", cb.from_user.id, nick, uid)
+            await safe(bot.send_message, uid, "🏅 Модератор удалил ваш ник из топа. Вы можете вернуться с другим ником: "
+                                              "«🏅 Топ» → «Участвовать».")
+    board = await db.top_board()
+    kb = InlineKeyboardBuilder()
+    for r in board[:40]:
+        kb.button(text=f"❌ {r['nick']} · {r['pts']}", callback_data=f"nkr:{r['user_id']}")
+    kb.button(text="◀ Админ", callback_data="adm")
+    kb.adjust(1)
+    text = (f"🏅 <b>Ники в топе</b>: {len(board)}\n{LINE}\nАвтофильтр не пускает ссылки, @, мат и слова вроде «админ», "
+            "«поддержка», «Сейвик». Если что-то проскочило — нажмите на ник, чтобы убрать его из топа "
+            "(пользователь получит уведомление).")
+    await show(cb, text, kb.as_markup(), alert)
 
 
 # ---------- referral program ----------
@@ -424,6 +585,8 @@ async def chat_ignore(cb: CallbackQuery, db: DB):
     uid, chat_id = cb.from_user.id, int(cid)
     name = await db.chat_name(uid, chat_id)
     await db.set_ignored(uid, chat_id, name, flag == "1")
+    if flag == "1":
+        await ach.record(cb.bot, db, uid, "ignore")
     await render_chat(cb, db, chat_id, "Чат игнорируется" if flag == "1" else "Слежка включена")
 
 
@@ -435,6 +598,8 @@ async def quick_ignore(cb: CallbackQuery, db: DB):
     name = await db.chat_name(uid, chat_id)
     ignored = flag == "1"
     await db.set_ignored(uid, chat_id, name, ignored)
+    if ignored:
+        await ach.record(cb.bot, db, uid, "ignore")
     if isinstance(cb.message, Message):
         await safe(cb.message.edit_reply_markup, reply_markup=quick_ignore_kb(chat_id, ignored))
     await safe(cb.answer, "Чат игнорируется" if ignored else "Слежка включена")
@@ -453,6 +618,7 @@ async def export(cb: CallbackQuery, db: DB):
     if not rows:
         await safe(cb.answer, "Ничего не найдено", show_alert=True)
         return
+    await ach.record(cb.bot, db, cb.from_user.id, "export")
     out = []
     for r in rows:
         flags = (" [удалено]" if r["deleted"] else "") + (" [изменено]" if r["edited"] else "")
@@ -550,6 +716,7 @@ async def toggle(cb: CallbackQuery, db: DB):
     except ValueError:
         await safe(cb.answer)
         return
+    await ach.record(cb.bot, db, cb.from_user.id, "settings")
     await render_settings(cb, db)
 
 
@@ -586,6 +753,8 @@ async def backup_now(cb: CallbackQuery, bot: Bot, db: DB):
         return
     await safe(cb.answer, "Готовлю бэкап…")
     ok = await send_backup(bot, db, cb.from_user.id)
+    if ok:
+        await ach.record(bot, db, cb.from_user.id, "backup")
     if not ok and isinstance(cb.message, Message):
         await safe(cb.message.answer, "⚠️ Не удалось создать бэкап. Подробности в логах бота.")
 
@@ -654,6 +823,7 @@ async def paid(msg: Message, db: DB):
     )
     if until is None:  # duplicate delivery of the same payment
         return
+    ach.request_check(msg.bot, db, msg.from_user.id)
     await safe(
         msg.answer,
         f"✅ <b>Оплата получена, спасибо!</b>\n{describe('paid', until)}",
@@ -714,6 +884,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
+    kb.button(text="🏅 Модерация ников", callback_data="nk")
     kb.button(text="📢 Канал", callback_data="ch")
     kb.button(text="📊 Источники рекламы", callback_data="src")
     kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
@@ -1360,6 +1531,7 @@ async def support_rate(cb: CallbackQuery, bot: Bot, db: DB):
         for admin in ADMINS:
             await safe(bot.send_message, admin, f"{note} от <code>{uid}</code>")
     log.info("support rating from %s: %s", uid, n)
+    await ach.record(bot, db, uid, "rating")
 
 
 # legacy button from older answers

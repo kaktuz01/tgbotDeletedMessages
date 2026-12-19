@@ -124,6 +124,29 @@ CREATE TABLE IF NOT EXISTS channel_posts (
 );
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS user_achievements (
+    user_id INTEGER NOT NULL,
+    ach_id TEXT NOT NULL,
+    tier INTEGER NOT NULL,
+    unlocked_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, ach_id)
+);
+CREATE TABLE IF NOT EXISTS user_events (
+    user_id INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (user_id, event)
+);
+CREATE TABLE IF NOT EXISTS top_nicks (
+    user_id INTEGER PRIMARY KEY,
+    nick TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    nick_key TEXT NOT NULL             -- casefolded nick: SQLite NOCASE folds only ASCII, not Cyrillic
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_top_nick_key ON top_nicks (nick_key);
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
 
 
@@ -484,6 +507,93 @@ class DB:
     async def channel_counts(self) -> dict:
         async with self.conn.execute("SELECT status, COUNT(*) n FROM channel_posts GROUP BY status") as c:
             return {r["status"]: r["n"] for r in await c.fetchall()}
+
+    # ---- achievements ----
+
+    async def ach_metrics(self, user_id) -> dict:
+        mine = "(SELECT id FROM connections WHERE user_id=:u)"
+        others = "COALESCE(from_id, 0) != :u"
+        edits_join = (
+            "FROM edits e JOIN messages m ON m.connection_id=e.connection_id AND m.chat_id=e.chat_id "
+            f"AND m.message_id=e.message_id WHERE e.connection_id IN {mine} AND COALESCE(m.from_id, 0) != :u"
+        )
+        q = f"""SELECT
+            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine}) AS saved,
+            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND from_id = :u) AS own,
+            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}) AS caught_del,
+            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}
+                AND media_kind IN ('photo','video','document','animation')) AS caught_media,
+            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}
+                AND media_kind IN ('voice','video_note')) AS caught_voice,
+            (SELECT COUNT(DISTINCT chat_id) FROM messages WHERE connection_id IN {mine}) AS chats,
+            (SELECT MIN(date) FROM messages WHERE connection_id IN {mine}) AS first,
+            (SELECT COUNT(*) {edits_join}) AS edits,
+            EXISTS(SELECT 1 {edits_join} GROUP BY e.connection_id, e.chat_id, e.message_id HAVING COUNT(*) >= 3) AS mind,
+            (SELECT COUNT(*) FROM payments WHERE user_id=:u AND refunded_at=0) AS paid,
+            (SELECT COUNT(*) FROM referrals WHERE referrer_id=:u AND rewarded=1) AS refs,
+            EXISTS(SELECT 1 FROM support_ratings WHERE user_id=:u) AS rated,
+            EXISTS(SELECT 1 FROM ignored WHERE user_id=:u) AS ignored_any,
+            (SELECT COALESCE(MAX(last_backup), 0) FROM settings WHERE user_id=:u) AS last_backup
+        """
+        async with self.conn.execute(q, {"u": user_id}) as c:
+            return dict(await c.fetchone())
+
+    async def add_event(self, user_id, event, ts) -> bool:
+        cur = await self.conn.execute("INSERT OR IGNORE INTO user_events VALUES (?,?,?)", (user_id, event, ts))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def events(self, user_id) -> set[str]:
+        async with self.conn.execute("SELECT event FROM user_events WHERE user_id=?", (user_id,)) as c:
+            return {r["event"] for r in await c.fetchall()}
+
+    async def ach_get(self, user_id) -> dict:
+        async with self.conn.execute("SELECT ach_id, tier FROM user_achievements WHERE user_id=?", (user_id,)) as c:
+            return {r["ach_id"]: r["tier"] for r in await c.fetchall()}
+
+    async def ach_set(self, user_id, ach_id, tier, ts):
+        await self.conn.execute("INSERT OR REPLACE INTO user_achievements VALUES (?,?,?,?)", (user_id, ach_id, tier, ts))
+        await self.conn.commit()
+
+    async def ach_candidates(self) -> list[int]:
+        async with self.conn.execute("SELECT user_id FROM access UNION SELECT user_id FROM connections") as c:
+            return [r["user_id"] for r in await c.fetchall()]
+
+    # ---- anonymous top ----
+
+    async def top_join(self, user_id, nick, ts) -> bool:
+        """False if the nickname is taken by someone else."""
+        import sqlite3
+
+        try:
+            await self.conn.execute(
+                "INSERT INTO top_nicks (user_id, nick, joined_at, nick_key) VALUES (?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET nick=excluded.nick, nick_key=excluded.nick_key",
+                (user_id, nick, ts, " ".join(nick.casefold().split())),
+            )
+            await self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            await self.conn.rollback()
+            return False
+
+    async def top_leave(self, user_id) -> bool:
+        cur = await self.conn.execute("DELETE FROM top_nicks WHERE user_id=?", (user_id,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def top_nick(self, user_id):
+        async with self.conn.execute("SELECT nick FROM top_nicks WHERE user_id=?", (user_id,)) as c:
+            r = await c.fetchone()
+        return r["nick"] if r else None
+
+    async def top_board(self) -> list[dict]:
+        async with self.conn.execute(
+            "SELECT t.user_id, t.nick, COALESCE(SUM(a.tier), 0) AS pts, COALESCE(MAX(a.unlocked_at), t.joined_at) AS last "
+            "FROM top_nicks t LEFT JOIN user_achievements a ON a.user_id=t.user_id "
+            "GROUP BY t.user_id ORDER BY pts DESC, last ASC"
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
 
     async def counts(self) -> dict:
         out = {}

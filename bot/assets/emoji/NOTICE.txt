@@ -1,0 +1,3 @@
+Emoji images in this folder are rendered from Noto Color Emoji
+Copyright 2013-2017 Google Inc. (https://github.com/googlefonts/noto-emoji)
+The emoji images are licensed under the Apache License, Version 2.0 (see LICENSE-Apache-2.0.txt).
