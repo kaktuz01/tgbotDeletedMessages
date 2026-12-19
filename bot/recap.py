@@ -77,7 +77,7 @@ def compute(rows: list[dict], owner_id: int) -> dict:
                 s["deleted_mine"] += 1
             else:
                 s["deleted_theirs"] += 1
-                deleters[short_name(r["from_name"]) or names[r["chat_id"]]] += 1
+                deleters[r["from_name"] or names[r["chat_id"]]] += 1
         text = r["text"] or ""
         if text:
             emojis.update(EMOJI_RE.findall(text))
@@ -111,32 +111,32 @@ def fmt_day(d) -> str:
 
 
 def caption(s: dict, year: int, chat_name: str | None = None) -> str:
-    """Short text under the card: only what the card itself does not show (HTML)."""
+    """Short text under the card, without decorative emoji: only what the card itself does not show (HTML)."""
     from html import escape as e
 
-    lines = [f"🎉 <b>Итоги {year} · {e(short_name(chat_name))}</b>" if chat_name else f"🎉 <b>Мои итоги {year}</b>", ""]
+    lines = [f"<b>Итоги {year} · {e(chat_name)}</b>" if chat_name else f"<b>Мои итоги {year}</b>", ""]
     if s["top_day"]:
         n = s["top_day_n"]
-        lines.append(f"📅 Самый насыщенный день — <b>{fmt_day(s['top_day'])}</b>, "
+        lines.append(f"Самый насыщенный день — <b>{fmt_day(s['top_day'])}</b>, "
                      f"{n} {plural(n, 'сообщение', 'сообщения', 'сообщений')}")
     if chat_name:
         if s["deleted"]:
             if s["deleted_theirs"] == s["deleted_mine"]:
-                lines.append(f"🏆 Удаляете поровну — по {s['deleted_mine']}")
+                lines.append(f"Удаляете поровну — по {s['deleted_mine']}")
             else:
                 who = "собеседник" if s["deleted_theirs"] > s["deleted_mine"] else "вы"
-                lines.append(f"🏆 Чаще удаляет <b>{who}</b>: {max(s['deleted_theirs'], s['deleted_mine'])} "
+                lines.append(f"Чаще удаляет <b>{who}</b>: {max(s['deleted_theirs'], s['deleted_mine'])} "
                              f"против {min(s['deleted_theirs'], s['deleted_mine'])}")
     elif s["top_deleter"]:
         name, n = s["top_deleter"]
-        lines.append(f"🏆 Главный удалятор — <b>{e(name)}</b>, {n} {plural(n, 'удаление', 'удаления', 'удалений')}")
+        lines.append(f"Главный удалятор — <b>{e(name)}</b>, {n} {plural(n, 'удаление', 'удаления', 'удалений')}")
     if not chat_name and s["top_chats"]:
-        lines.append("👥 Чаще всего на связи: " + ", ".join(e(short_name(n)) for n, _, _ in s["top_chats"][:3]))
+        lines.append("Чаще всего на связи — " + ", ".join(e(n) for n, _, _ in s["top_chats"][:3]))
     if s["top_emojis"]:
-        lines.append("😍 Любимые эмодзи: " + "".join(s["top_emojis"]))
-    media = [(s["photos"], "📸", ("фото", "фото", "фото")), (s["videos"], "🎬", ("видео", "видео", "видео")),
-             (s["voices"], "🎤", ("голосовое", "голосовых", "голосовых")), (s["circles"], "⭕", ("кружок", "кружка", "кружков"))]
-    media_txt = [f"{icon} {n} {plural(n, *forms)}" for n, icon, forms in media if n]
+        lines.append("Любимые эмодзи — " + "".join(s["top_emojis"]))
+    media = [(s["photos"], ("фото", "фото", "фото")), (s["videos"], ("видео", "видео", "видео")),
+             (s["voices"], ("голосовое", "голосовых", "голосовых")), (s["circles"], ("кружок", "кружка", "кружков"))]
+    media_txt = [f"{n} {plural(n, *forms)}" for n, forms in media if n]
     if media_txt:
         lines.append("")
         lines.append(" · ".join(media_txt))

@@ -114,7 +114,7 @@ async def main():
     assert data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 20000
     cap = ph[0]["caption"]
     assert "Мои итоги" in cap and "Главный удалятор — <b>Bob</b>, 3 удаления" in cap and "Самый насыщенный день" in cap, cap
-    assert "Сообщений:" not in cap and "(@" not in cap, "numbers from the card are not repeated"
+    assert "Сообщений:" not in cap and "🏆" not in cap, "no repeats of the card, no decorative emoji"
     assert "yrc" in str(ph[0]["reply_markup"])
     print("recap: overall card (PNG) + caption with totals, deletions and top deleter: ok")
 
