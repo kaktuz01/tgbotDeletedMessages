@@ -445,6 +445,21 @@ class DB:
         ) as c:
             return [dict(r) for r in await c.fetchall()]
 
+    # ---- year in review ----
+
+    async def recap_rows(self, user_id, start, end, chat_id=None):
+        q = (
+            "SELECT m.chat_id, m.chat_name, m.from_id, m.from_name, m.date, m.text, m.media_kind, m.deleted, m.edited "
+            "FROM messages m JOIN connections c ON c.id=m.connection_id "
+            "WHERE c.user_id=? AND m.date>=? AND m.date<?"
+        )
+        args = [user_id, start, end]
+        if chat_id is not None:
+            q += " AND m.chat_id=?"
+            args.append(chat_id)
+        async with self.conn.execute(q, args) as c:
+            return [dict(r) for r in await c.fetchall()]
+
     async def counts(self) -> dict:
         out = {}
         for t in ("connections", "messages", "users", "payments"):

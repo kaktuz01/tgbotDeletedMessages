@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import time
+from collections import Counter
+from datetime import datetime
 
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -26,9 +28,11 @@ from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TE
 from .db import DB
 from .legal import OFFER_URL, terms_text
 from .logsetup import log_file, only_problems, read_tail
+from .recap import caption as recap_caption
+from .recap import compute, recap_year, render_card, year_bounds
 from .safe import safe
 from .storage import MEDIA_RETENTION_DAYS, cleanup_media, disk_report, format_report, human
-from .util import esc, fmt_date, fmt_short, fmt_ts, plural
+from .util import esc, fmt_date, fmt_short, fmt_ts, get_tz, plural
 
 log = logging.getLogger("bot.ui")
 router = Router()
@@ -97,6 +101,10 @@ def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboar
     kb.button(text="💎 Подписка", callback_data="sub")
     kb.button(text="🎁 Пригласить друга", callback_data="ref")
     layout += [2, 2, 2]
+    year = recap_year()
+    if year:  # December and January
+        kb.button(text=f"🎉 Итоги {year}", callback_data="yr")
+        layout.append(1)
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
         layout.append(1)
@@ -144,7 +152,10 @@ def quick_ignore_kb(chat_id: int, ignored: bool) -> InlineKeyboardMarkup:
 
 async def show(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup, alert: str | None = None):
     if isinstance(cb.message, Message):
-        await safe(cb.message.edit_text, text, reply_markup=kb)
+        if cb.message.text is None:  # a photo (e.g. the year card): send a new message instead
+            await safe(cb.message.answer, text, reply_markup=kb)
+        else:
+            await safe(cb.message.edit_text, text, reply_markup=kb)
     await safe(cb.answer, alert)
 
 
@@ -227,6 +238,85 @@ async def check_connection(cb: CallbackQuery, db: DB):
             "выбран этот бот и разрешён доступ к сообщениям. Нужен Telegram Premium.",
             show_alert=True,
         )
+
+
+# ---------- year in review ----------
+
+RECAP_COOLDOWN = 10
+_recap_last: dict[int, float] = {}
+
+
+def _recap_busy(user_id: int) -> bool:
+    now = time.time()
+    if now - _recap_last.get(user_id, 0) < RECAP_COOLDOWN:
+        return True
+    _recap_last[user_id] = now
+    return False
+
+
+async def _send_recap(cb: CallbackQuery, bot: Bot, db: DB, chat_id: int | None):
+    year = recap_year() or datetime.now(get_tz()).year
+    start, end = year_bounds(year)
+    uid = cb.from_user.id
+    rows = await db.recap_rows(uid, start, end, chat_id)
+    if len(rows) < 10:
+        await safe(cb.answer, "Пока мало данных: итоги появятся, когда бот сохранит побольше переписки.", show_alert=True)
+        return
+    if _recap_busy(uid):
+        await safe(cb.answer, "Секунду, итоги уже готовятся…")
+        return
+    await safe(cb.answer, "Готовлю итоги…")
+    me = await bot.me()
+    stats = await asyncio.to_thread(compute, rows, uid)
+    chat_name = rows[0]["chat_name"] if chat_id is not None else None
+    subtitle = f"чат: {chat_name}" if chat_name else "мой год в Telegram"
+    png = await asyncio.to_thread(render_card, stats, year, subtitle, me.username, chat_id is not None)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="💬 Итоги по чатам", callback_data="yrc")
+    kb.button(text="🎁 Пригласить друга", callback_data="ref")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(1)
+    if isinstance(cb.message, Message):
+        await safe(
+            cb.message.answer_photo,
+            BufferedInputFile(png, filename=f"itogi_{year}.png"),
+            caption=recap_caption(stats, year, chat_name),
+            reply_markup=kb.as_markup(),
+        )
+    log.info("year recap for %s (chat=%s): %s messages", uid, chat_id, stats["total"])
+
+
+@router.callback_query(F.data == "yr")
+async def recap_all(cb: CallbackQuery, bot: Bot, db: DB):
+    await _send_recap(cb, bot, db, None)
+
+
+@router.callback_query(F.data == "yrc")
+async def recap_chats(cb: CallbackQuery, db: DB):
+    year = recap_year() or datetime.now(get_tz()).year
+    start, end = year_bounds(year)
+    rows = await db.recap_rows(cb.from_user.id, start, end)
+    top = Counter((r["chat_id"], r["chat_name"] or str(r["chat_id"])) for r in rows).most_common(10)
+    kb = InlineKeyboardBuilder()
+    for (chat_id, name), n in top:
+        kb.button(text=f"{name[:28]} · {n}", callback_data=f"yrh:{chat_id}")
+    kb.button(text="🏠 Меню", callback_data="m")
+    kb.adjust(1)
+    text = (
+        f"💬 <b>Итоги {year} по чатам</b>\n{LINE}\nВыберите чат, чтобы получить его карточку 👇"
+        if top else "Пока нет сохранённых чатов за этот год."
+    )
+    await show(cb, text, kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("yrh:"))
+async def recap_chat(cb: CallbackQuery, bot: Bot, db: DB):
+    try:
+        chat_id = int(cb.data[4:])
+    except ValueError:
+        await safe(cb.answer)
+        return
+    await _send_recap(cb, bot, db, chat_id)
 
 
 # ---------- referral program ----------
