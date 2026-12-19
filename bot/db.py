@@ -115,6 +115,15 @@ CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals (referrer_id);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS channel_posts (
+    post_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,          -- published | skipped | expired
+    at INTEGER NOT NULL,
+    message_id INTEGER
+);
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
 
 
@@ -459,6 +468,22 @@ class DB:
             args.append(chat_id)
         async with self.conn.execute(q, args) as c:
             return [dict(r) for r in await c.fetchall()]
+
+    # ---- channel autoposting ----
+
+    async def channel_done_ids(self) -> set[str]:
+        async with self.conn.execute("SELECT post_id FROM channel_posts") as c:
+            return {r["post_id"] for r in await c.fetchall()}
+
+    async def channel_mark(self, post_id, status, ts, message_id=None):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO channel_posts VALUES (?,?,?,?)", (post_id, status, ts, message_id)
+        )
+        await self.conn.commit()
+
+    async def channel_counts(self) -> dict:
+        async with self.conn.execute("SELECT status, COUNT(*) n FROM channel_posts GROUP BY status") as c:
+            return {r["status"]: r["n"] for r in await c.fetchall()}
 
     async def counts(self) -> dict:
         out = {}

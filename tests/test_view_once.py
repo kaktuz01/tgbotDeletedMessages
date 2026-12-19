@@ -147,4 +147,10 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        os._exit(1)  # don't hang on the open database thread

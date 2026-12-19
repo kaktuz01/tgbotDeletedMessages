@@ -88,6 +88,9 @@ async def log_startup(bot, db: DB, media_dir) -> None:
     from .ui import SUPPORT_CHAT_ID, support_mode  # local import: ui imports this module
 
     log.info("support: mode=%s%s", support_mode(), f" chat={SUPPORT_CHAT_ID}" if SUPPORT_CHAT_ID else "")
+    from .channel import CHANNEL_ID, schedule_text
+
+    log.info("channel: %s", f"{CHANNEL_ID} ({schedule_text()})" if CHANNEL_ID else "off")
     c = await db.counts()
     log.info(
         "db: connections=%s messages=%s users=%s payments=%s",

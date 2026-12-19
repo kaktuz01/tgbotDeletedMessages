@@ -21,6 +21,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from .backup import backup_loop
+from .channel import channel_loop
 from .reminders import reminder_loop
 from .billing import ADMINS, REF_BONUS_DAYS, REF_DAYS_TEXT, TRIAL_DAYS, describe, status
 from .db import DB
@@ -419,11 +420,13 @@ async def main():
         )
     task = asyncio.create_task(backup_loop(bot, db))
     task2 = asyncio.create_task(reminder_loop(bot, db))
+    task3 = asyncio.create_task(channel_loop(bot, db))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         task.cancel()
         task2.cancel()
+        task3.cancel()
         await db.close()
 
 

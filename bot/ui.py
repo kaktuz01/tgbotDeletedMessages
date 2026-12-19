@@ -24,6 +24,13 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from .backup import send_backup, send_full_backup
+from .channel import CHANNEL_ID, channel_link
+from .channel import enabled as channel_enabled
+from .channel import next_slot
+from .channel import publish as channel_publish
+from .channel import queue as channel_queue
+from .channel import schedule_text as channel_schedule_text
+from .channel import send_post as channel_send_post
 from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TEXT, TRIAL_DAYS, classify, describe, status
 from .db import DB
 from .legal import OFFER_URL, terms_text
@@ -125,6 +132,8 @@ def support_button(kb: InlineKeyboardBuilder, text: str = "✉️ Поддерж
 
 def help_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    if channel_link():
+        kb.button(text="📢 Наш канал: фишки Telegram", url=channel_link())
     support_button(kb)
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
@@ -705,6 +714,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
+    kb.button(text="📢 Канал", callback_data="ch")
     kb.button(text="📊 Источники рекламы", callback_data="src")
     kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
     kb.button(text="🧹 Очистить старые медиа сейчас", callback_data="mcl")
@@ -893,6 +903,109 @@ async def source_link_cmd(msg: Message, command: CommandObject, bot: Bot):
         f"🔗 Ссылка для источника <b>{esc(name)}</b>:\n<code>{link}</code>\n\n"
         "Вставьте её в рекламу. Статистика — «👑 Админ → 📊 Источники рекламы».",
     )
+
+
+async def _channel_screen(cb: CallbackQuery, db: DB, alert: str | None = None):
+    kb = InlineKeyboardBuilder()
+    if not channel_enabled():
+        kb.button(text="◀ Админ", callback_data="adm")
+        await show(
+            cb,
+            f"📢 <b>Канал</b>\n{LINE}\nАвтопостинг выключен. Добавьте на хостинге переменную "
+            "<code>CHANNEL_ID</code> (например <code>@saveik_news</code>), сделайте бота администратором "
+            "канала с правом публикации и перезапустите бота.",
+            kb.as_markup(), alert,
+        )
+        return
+    now = int(time.time())
+    nxt, waiting = await channel_queue(db, now)
+    counts = await db.channel_counts()
+    slot = next_slot(now)
+    kb.button(text="👁 Предпросмотр следующего", callback_data="chp")
+    kb.button(text="🚀 Опубликовать сейчас", callback_data="chn")
+    kb.button(text="⏭ Пропустить следующий", callback_data="chs")
+    kb.button(text="◀ Админ", callback_data="adm")
+    kb.adjust(1)
+    text = (
+        f"📢 <b>Канал {esc(CHANNEL_ID)}</b>\n{LINE}\n"
+        f"🗓 Расписание: {channel_schedule_text()}\n"
+        f"⏰ Ближайший слот: {fmt_short(slot) if slot else '—'}\n"
+        f"📝 Следующий пост: <b>{esc(nxt['title']) if nxt else 'нет (очередь пуста)'}</b>\n"
+        f"📦 В очереди: <b>{len(waiting)}</b> · опубликовано: <b>{counts.get('published', 0)}</b>"
+        f" · пропущено: {counts.get('skipped', 0) + counts.get('expired', 0)}\n\n"
+        "<i>Посты лежат в content/channel_posts.json — новые пишет Claude.</i>"
+    )
+    await show(cb, text, kb.as_markup(), alert)
+
+
+def _admin_only(cb: CallbackQuery) -> bool:
+    return cb.from_user.id in ADMINS
+
+
+@router.callback_query(F.data == "ch")
+async def channel_view(cb: CallbackQuery, db: DB):
+    if not _admin_only(cb):
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await _channel_screen(cb, db)
+
+
+@router.callback_query(F.data == "chp")
+async def channel_preview(cb: CallbackQuery, bot: Bot, db: DB):
+    if not _admin_only(cb) or not channel_enabled():
+        await safe(cb.answer)
+        return
+    nxt, _ = await channel_queue(db)
+    if nxt is None:
+        await safe(cb.answer, "Очередь пуста", show_alert=True)
+        return
+    await safe(cb.answer, "Предпросмотр отправлен сюда")
+    try:
+        await channel_send_post(bot, cb.from_user.id, nxt)
+    except Exception as e:
+        await safe(bot.send_message, cb.from_user.id, f"⚠️ Не удалось показать пост: {esc(str(e))[:200]}")
+
+
+@router.callback_query(F.data == "chn")
+async def channel_publish_ask(cb: CallbackQuery, db: DB):
+    if not _admin_only(cb) or not channel_enabled():
+        await safe(cb.answer)
+        return
+    nxt, _ = await channel_queue(db)
+    if nxt is None:
+        await safe(cb.answer, "Очередь пуста", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🚀 Да, опубликовать", callback_data="chy")
+    kb.button(text="◀ Отмена", callback_data="ch")
+    kb.adjust(1)
+    await show(cb, f"Опубликовать сейчас в {esc(CHANNEL_ID)}?\n<b>{esc(nxt['title'])}</b>", kb.as_markup())
+
+
+@router.callback_query(F.data == "chy")
+async def channel_publish_now(cb: CallbackQuery, bot: Bot, db: DB):
+    if not _admin_only(cb) or not channel_enabled():
+        await safe(cb.answer)
+        return
+    nxt, _ = await channel_queue(db)
+    if nxt is None:
+        await safe(cb.answer, "Очередь пуста", show_alert=True)
+        return
+    ok = await channel_publish(bot, db, nxt)
+    await _channel_screen(cb, db, "✅ Опубликовано" if ok else "⚠️ Не получилось, подробности в сообщении выше")
+
+
+@router.callback_query(F.data == "chs")
+async def channel_skip(cb: CallbackQuery, db: DB):
+    if not _admin_only(cb) or not channel_enabled():
+        await safe(cb.answer)
+        return
+    nxt, _ = await channel_queue(db)
+    if nxt is None:
+        await safe(cb.answer, "Очередь пуста", show_alert=True)
+        return
+    await db.channel_mark(nxt["id"], "skipped", int(time.time()))
+    await _channel_screen(cb, db, f"Пропущен: {nxt['title']}"[:190])
 
 
 @router.callback_query(F.data == "adm")
