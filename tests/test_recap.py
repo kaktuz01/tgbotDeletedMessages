@@ -113,7 +113,8 @@ async def main():
     data = ph[0]["photo"].data
     assert data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 20000
     cap = ph[0]["caption"]
-    assert "Итоги" in cap and "Сообщений: <b>68</b>" in cap and "Удалено: <b>3</b>" in cap and "Главный удалятор: <b>Bob</b> (3)" in cap, cap
+    assert "Мои итоги" in cap and "Главный удалятор — <b>Bob</b>, 3 удаления" in cap and "Самый насыщенный день" in cap, cap
+    assert "Сообщений:" not in cap and "(@" not in cap, "numbers from the card are not repeated"
     assert "yrc" in str(ph[0]["reply_markup"])
     print("recap: overall card (PNG) + caption with totals, deletions and top deleter: ok")
 
@@ -131,7 +132,7 @@ async def main():
     # per-chat card
     c = await feed(**cbq("yrh:77"))
     ph = sent(c, "SendPhoto", 10)
-    assert ph and "Итоги" in ph[0]["caption"] and "Bob" in ph[0]["caption"] and "Чаще удаляет: <b>собеседник</b>" in ph[0]["caption"], c
+    assert ph and "Итоги" in ph[0]["caption"] and "Bob" in ph[0]["caption"] and "Чаще удаляет <b>собеседник</b>: 3 против 0" in ph[0]["caption"], c
     U._recap_last.clear()
     print("recap: cooldown, chats list from a photo, per-chat card: ok")
 
