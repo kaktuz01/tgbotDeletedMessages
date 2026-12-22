@@ -18,6 +18,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton as Btn,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     LabeledPrice,
     Message,
     PreCheckoutQuery,
@@ -30,11 +31,14 @@ from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
 from .channel import enabled as channel_enabled
-from .channel import next_slot
+from .channel import plan as channel_plan
+from .channel import post_markup as channel_post_markup
+from .channel import post_text as channel_post_text
 from .channel import publish as channel_publish
 from .channel import queue as channel_queue
 from .channel import schedule_text as channel_schedule_text
-from .channel import send_post as channel_send_post
+from .channel import render_cover as channel_render_cover
+from .channel import when_text
 from .billing import ADMINS, PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TEXT, TRIAL_DAYS, classify, describe, status
 from .db import DB
 from .legal import OFFER_URL, terms_text
@@ -1093,22 +1097,22 @@ async def _channel_screen(cb: CallbackQuery, db: DB, alert: str | None = None):
         )
         return
     now = int(time.time())
-    nxt, waiting = await channel_queue(db, now)
+    _, waiting = await channel_queue(db, now)
+    items = channel_plan(waiting, now)
     counts = await db.channel_counts()
-    slot = next_slot(now)
-    kb.button(text="👁 Предпросмотр следующего", callback_data="chp")
-    kb.button(text="🚀 Опубликовать сейчас", callback_data="chn")
-    kb.button(text="⏭ Пропустить следующий", callback_data="chs")
+    if items:
+        kb.button(text=f"👁 Посмотреть посты ({len(items)})", callback_data="chp")
     kb.button(text="◀ Админ", callback_data="adm")
     kb.adjust(1)
+    lines = [f"{when_text(slot) if slot else 'без даты'} — <b>{esc(p['title'])}</b>" for slot, p in items[:5]]
+    dated = [slot for slot, _ in items if slot]
+    if len(items) > 5 and dated:
+        lines.append(f"…и ещё {len(items) - 5}, последний выйдет {when_text(dated[-1])}")
     text = (
         f"📢 <b>Канал {esc(CHANNEL_ID)}</b>\n{LINE}\n"
-        f"🗓 Расписание: {channel_schedule_text()}\n"
-        f"⏰ Ближайший слот: {fmt_short(slot) if slot else '—'}\n"
-        f"📝 Следующий пост: <b>{esc(nxt['title']) if nxt else 'нет (очередь пуста)'}</b>\n"
-        f"📦 В очереди: <b>{len(waiting)}</b> · опубликовано: <b>{counts.get('published', 0)}</b>"
-        f" · пропущено: {counts.get('skipped', 0) + counts.get('expired', 0)}\n\n"
-        "<i>Посты лежат в content/channel_posts.json — новые пишет Claude.</i>"
+        f"Расписание: {channel_schedule_text()}\n"
+        f"Опубликовано: <b>{counts.get('published', 0)}</b> · убрано: {counts.get('skipped', 0) + counts.get('expired', 0)}\n\n"
+        "🗓 <b>Ближайшие посты</b>\n" + ("\n".join(lines) if lines else "Очередь пуста — попросите Claude написать новые.")
     )
     await show(cb, text, kb.as_markup(), alert)
 
@@ -1125,62 +1129,105 @@ async def channel_view(cb: CallbackQuery, db: DB):
     await _channel_screen(cb, db)
 
 
-@router.callback_query(F.data == "chp")
+_preview_lock = asyncio.Lock()
+
+
+def _preview_kb(post: dict, slot: int | None, i: int, items: list, username: str) -> InlineKeyboardMarkup:
+    own = channel_post_markup(post, username)
+    rows = list(own.inline_keyboard) if own else []  # the button subscribers will see
+    when = f"🗓 Выйдет {when_text(slot)}" if slot else "⚠️ Не успеет выйти в свои даты"
+    rows.append([Btn(text=when, callback_data="noop")])
+    nav = []
+    if i > 0:
+        nav.append(Btn(text="◀", callback_data=f"cpv:{items[i - 1][1]['id']}"))
+    nav.append(Btn(text=f"{i + 1} из {len(items)}", callback_data="noop"))
+    if i < len(items) - 1:
+        nav.append(Btn(text="▶", callback_data=f"cpv:{items[i + 1][1]['id']}"))
+    rows.append(nav)
+    rows.append([Btn(text="🚀 Опубликовать", callback_data=f"cpp:{post['id']}"),
+                 Btn(text="🗑 Убрать", callback_data=f"cpd:{post['id']}")])
+    rows.append([Btn(text="✖️ Закрыть", callback_data="cpx")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_preview(cb: CallbackQuery, bot: Bot, db: DB, post_id: str | None = None, index: int = 0):
+    """Show one queued post. There is a single preview message: arrows edit it, reopening replaces it."""
+    uid = cb.from_user.id
+    async with _preview_lock:
+        now = int(time.time())
+        items = channel_plan((await channel_queue(db, now))[1], now)
+        old = int(await db.kv_get(f"preview_msg:{uid}", "0") or 0)
+        editing = isinstance(cb.message, Message) and bool(cb.message.photo)
+        if not items:
+            for mid in {old, cb.message.message_id if editing else 0} - {0}:
+                await safe(bot.delete_message, uid, mid)
+            await db.kv_set(f"preview_msg:{uid}", 0)
+            await safe(bot.send_message, uid, "Очередь канала пуста.")
+            return
+        i = next((k for k, (_, p) in enumerate(items) if p["id"] == post_id), min(index, len(items) - 1))
+        slot, post = items[i]
+        username = (await bot.me()).username
+        png = await asyncio.to_thread(channel_render_cover, post.get("title", ""), post.get("subtitle", ""))
+        photo = BufferedInputFile(png, filename="cover.png")
+        caption, kb = channel_post_text(post, username), _preview_kb(post, slot, i, items, username)
+        if editing:
+            media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
+            await safe(cb.message.edit_media, media, reply_markup=kb)
+            return
+        if old:
+            await safe(bot.delete_message, uid, old)
+        sent = await safe(bot.send_photo, uid, photo, caption=caption, reply_markup=kb)
+        await db.kv_set(f"preview_msg:{uid}", sent.message_id if sent else 0)
+
+
+# chn / chy / chs: buttons of channel screens sent by older versions
+@router.callback_query(F.data.in_({"chp", "chn", "chy", "chs"}) | F.data.startswith("cpv:"))
 async def channel_preview(cb: CallbackQuery, bot: Bot, db: DB):
+    await safe(cb.answer)
+    if _admin_only(cb) and channel_enabled():
+        await _show_preview(cb, bot, db, cb.data[4:] if cb.data.startswith("cpv:") else None)
+
+
+@router.callback_query(F.data.startswith("cpp:") | F.data.startswith("cpd:"))
+async def channel_post_ask(cb: CallbackQuery):
+    await safe(cb.answer)
+    if not _admin_only(cb) or not isinstance(cb.message, Message):
+        return
+    pid = cb.data[4:]
+    yes = (Btn(text="🚀 Да, опубликовать в канал сейчас", callback_data=f"cpP:{pid}") if cb.data.startswith("cpp:")
+           else Btn(text="🗑 Да, убрать из очереди навсегда", callback_data=f"cpD:{pid}"))
+    await safe(cb.message.edit_reply_markup, reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[yes], [Btn(text="◀ Отмена", callback_data=f"cpv:{pid}")]]))
+
+
+@router.callback_query(F.data.startswith("cpP:") | F.data.startswith("cpD:"))
+async def channel_post_do(cb: CallbackQuery, bot: Bot, db: DB):
     if not _admin_only(cb) or not channel_enabled():
         await safe(cb.answer)
         return
-    nxt, _ = await channel_queue(db)
-    if nxt is None:
-        await safe(cb.answer, "Очередь пуста", show_alert=True)
-        return
-    await safe(cb.answer, "Предпросмотр отправлен сюда")
-    try:
-        await channel_send_post(bot, cb.from_user.id, nxt)
-    except Exception as e:
-        await safe(bot.send_message, cb.from_user.id, f"⚠️ Не удалось показать пост: {esc(str(e))[:200]}")
+    pid = cb.data[4:]
+    async with _preview_lock:  # a double tap must not publish twice
+        now = int(time.time())
+        items = channel_plan((await channel_queue(db, now))[1], now)
+        i = next((k for k, (_, p) in enumerate(items) if p["id"] == pid), None)
+        if i is None:
+            note = "Этого поста уже нет в очереди"
+        elif cb.data.startswith("cpD:"):
+            await db.channel_mark(pid, "skipped", now)
+            note = "Убрано из очереди"
+        else:
+            note = "✅ Опубликовано" if await channel_publish(bot, db, items[i][1]) else (
+                "⚠️ Не получилось. Проверьте, что бот — админ канала с правом публикации")
+    await safe(cb.answer, note, show_alert=note.startswith("⚠️"))
+    await _show_preview(cb, bot, db, pid, i or 0)
 
 
-@router.callback_query(F.data == "chn")
-async def channel_publish_ask(cb: CallbackQuery, db: DB):
-    if not _admin_only(cb) or not channel_enabled():
-        await safe(cb.answer)
-        return
-    nxt, _ = await channel_queue(db)
-    if nxt is None:
-        await safe(cb.answer, "Очередь пуста", show_alert=True)
-        return
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🚀 Да, опубликовать", callback_data="chy")
-    kb.button(text="◀ Отмена", callback_data="ch")
-    kb.adjust(1)
-    await show(cb, f"Опубликовать сейчас в {esc(CHANNEL_ID)}?\n<b>{esc(nxt['title'])}</b>", kb.as_markup())
-
-
-@router.callback_query(F.data == "chy")
-async def channel_publish_now(cb: CallbackQuery, bot: Bot, db: DB):
-    if not _admin_only(cb) or not channel_enabled():
-        await safe(cb.answer)
-        return
-    nxt, _ = await channel_queue(db)
-    if nxt is None:
-        await safe(cb.answer, "Очередь пуста", show_alert=True)
-        return
-    ok = await channel_publish(bot, db, nxt)
-    await _channel_screen(cb, db, "✅ Опубликовано" if ok else "⚠️ Не получилось, подробности в сообщении выше")
-
-
-@router.callback_query(F.data == "chs")
-async def channel_skip(cb: CallbackQuery, db: DB):
-    if not _admin_only(cb) or not channel_enabled():
-        await safe(cb.answer)
-        return
-    nxt, _ = await channel_queue(db)
-    if nxt is None:
-        await safe(cb.answer, "Очередь пуста", show_alert=True)
-        return
-    await db.channel_mark(nxt["id"], "skipped", int(time.time()))
-    await _channel_screen(cb, db, f"Пропущен: {nxt['title']}"[:190])
+@router.callback_query(F.data == "cpx")
+async def channel_preview_close(cb: CallbackQuery, db: DB):
+    await safe(cb.answer)
+    if isinstance(cb.message, Message):
+        await safe(cb.message.delete)
+    await db.kv_set(f"preview_msg:{cb.from_user.id}", 0)
 
 
 @router.callback_query(F.data == "upd")

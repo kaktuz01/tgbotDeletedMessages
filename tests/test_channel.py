@@ -109,17 +109,56 @@ async def main():
     c = await feed(**cbq("ch"))
     t = sent(c, "EditMessageText")[0]["text"]
     assert "@test_channel" in t and "Пн, Ср, Пт в 19:00" in t and posts[0]["title"] in t, t
+    assert f"Посмотреть посты ({len(posts)})" in str(sent(c, "EditMessageText")[0]["reply_markup"])
+
+    # the plan: every post has its own slot, dated posts wait for their window
+    pl = C.plan(posts, at(2026, 12, 22, 11, 30))
+    assert C.when_text(pl[0][0]) == "ср 23.12 в 19:00" and pl[0][1]["id"] == "welcome", pl[0]
+    slots = [x for x, _ in pl]
+    assert None not in slots and slots == sorted(set(slots)) and len(pl) == len(posts)
+    assert C.when_text(next(x for x, p in pl if p["id"] == "newyear")) == "пт 01.01 в 19:00"
+    assert C.plan([{"id": "z", "title": "Z", "text": "", "to": "2026-12-22"}], at(2026, 12, 22, 11, 30))[0][0] is None
+    print("channel: publishing plan with dates and windows: ok")
+
+    def press(data, frm=ADMIN):  # a button under the preview (a photo message)
+        u = cbq(data, frm)
+        u["callback_query"]["message"].pop("text")
+        u["callback_query"]["message"]["photo"] = [{"file_id": "x", "file_unique_id": "y", "width": 1, "height": 1}]
+        return u
+
+    order = [p["id"] for _, p in C.plan(posts, int(time.time()))]
     c = await feed(**cbq("chp"))
     pv = sent(c, "SendPhoto", 99)
-    assert pv and "start=src_channel" in pv[0]["caption"] and "start=src_channel" in str(pv[0]["reply_markup"]), c
-    c = await feed(**cbq("chn"))
-    assert "chy" in str(sent(c, "EditMessageText")[0]["reply_markup"])
-    c = await feed(**cbq("chy"))
-    assert sent(c, "SendPhoto", "@test_channel") and [1 for k, d in c if k == "PinChatMessage"], c
-    assert "welcome" in await db.channel_done_ids()
-    c = await feed(**cbq("chs"))
+    kb = str(pv[0]["reply_markup"])
+    assert len(pv) == 1 and "start=src_channel" in pv[0]["caption"], c
+    assert "Выйдет" in kb and f"1 из {len(posts)}" in kb and f"cpv:{order[1]}" in kb and "'◀'" not in kb, kb
+    first = int(await db.kv_get("preview_msg:99"))
+    c = await feed(**cbq("chp"))   # opened again: the old preview is replaced, not duplicated
+    assert len(sent(c, "SendPhoto", 99)) == 1 and sent(c, "DeleteMessage")[0]["message_id"] == first, c
+    c = await feed(**press(f"cpv:{order[1]}"))   # the arrow shows ANOTHER post in the same message
+    em = sent(c, "EditMessageMedia")
+    title2 = next(p for p in posts if p["id"] == order[1])
+    assert len(em) == 1 and not sent(c, "SendPhoto") and f"2 из {len(posts)}" in str(em[0]["reply_markup"]), c
+    assert em[0]["media"]["caption"] == C.post_text(title2, (await bot.me()).username)
+    c = await feed(**press(f"cpv:{order[1]}", USER))
+    assert not sent(c, "EditMessageMedia"), "admin only"
+
+    c = await feed(**press("cpp:welcome"))
+    assert "cpP:welcome" in str(sent(c, "EditMessageReplyMarkup")[0]["reply_markup"]) and not sent(c, "SendPhoto")
+    c = await feed(**press("cpP:welcome", USER))
+    assert "welcome" not in await db.channel_done_ids(), "admin only"
+    c = await feed(**press("cpP:welcome"))
+    assert len(sent(c, "SendPhoto", "@test_channel")) == 1 and [1 for k, d in c if k == "PinChatMessage"], c
+    assert "welcome" in await db.channel_done_ids() and sent(c, "EditMessageMedia")
+    c = await feed(**press("cpP:welcome"))
+    assert not sent(c, "SendPhoto", "@test_channel"), "a second tap does not publish twice"
+    c = await feed(**press(f"cpd:{posts[1]['id']}"))
+    assert posts[1]["id"] not in await db.channel_done_ids(), "asks first"
+    c = await feed(**press(f"cpD:{posts[1]['id']}"))
     assert posts[1]["id"] in await db.channel_done_ids()
-    print("channel: admin screen, preview, publish now (+pin), skip, admin-only: ok")
+    c = await feed(**press("cpx"))
+    assert sent(c, "DeleteMessage")
+    print("channel: one preview with arrows and dates, publish (+pin) / remove with confirmation, admin-only: ok")
 
     # schedule: Mon/Wed/Fri 19:00 MSK
     CALLS.clear()

@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from aiogram import Bot
@@ -113,6 +114,26 @@ async def queue(db: DB, now: int | None = None) -> tuple[dict | None, list[dict]
     return nxt, waiting
 
 
+def plan(waiting: list[dict], now: int) -> list[tuple[int | None, dict]]:
+    """When each waiting post will go out, in publishing order. None: no slot fits its date window."""
+    left, out, t = list(waiting), [], now
+    for _ in range(1000):
+        slot = next_slot(t)
+        if not left or slot is None or all(_in_window(p, slot) == "late" for p in left):
+            break
+        t = slot
+        post = next((p for p in left if _in_window(p, slot) == "ok"), None)
+        if post is not None:
+            left.remove(post)
+            out.append((slot, post))
+    return out + [(None, p) for p in left]
+
+
+def when_text(slot: int) -> str:
+    d = datetime.fromtimestamp(slot, get_tz())
+    return f"{WEEKDAYS[d.weekday()].lower()} {d:%d.%m} в {d:%H:%M}"
+
+
 # ---------------- rendering ----------------
 
 def _bg(w: int, h: int) -> Image.Image:
@@ -146,6 +167,7 @@ def _wrap(draw, text: str, font, max_w: int, max_lines: int) -> list[str]:
     return lines
 
 
+@lru_cache(maxsize=32)
 def render_cover(title: str, subtitle: str = "", tag: str = "СЕЙВИК | ФИШКИ TELEGRAM") -> bytes:
     w, h, pad = 1280, 720, 80
     img = _bg(w, h)
