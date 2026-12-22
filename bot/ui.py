@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,6 +25,8 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import achievements as ach
+from . import updater
+from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
 from .channel import enabled as channel_enabled
@@ -884,6 +887,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
     kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
+    kb.button(text="🔄 Обновить бота", callback_data="upd")
     kb.button(text="🏅 Модерация ников", callback_data="nk")
     kb.button(text="📢 Канал", callback_data="ch")
     kb.button(text="📊 Источники рекламы", callback_data="src")
@@ -1177,6 +1181,61 @@ async def channel_skip(cb: CallbackQuery, db: DB):
         return
     await db.channel_mark(nxt["id"], "skipped", int(time.time()))
     await _channel_screen(cb, db, f"Пропущен: {nxt['title']}"[:190])
+
+
+@router.callback_query(F.data == "upd")
+async def update_view(cb: CallbackQuery):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await safe(cb.answer, "Проверяю GitHub…")
+    info = await updater.remote_info()
+    remote = info.get("version")
+    kb = InlineKeyboardBuilder()
+    if remote and remote == BOT_VERSION:
+        state = "✅ Уже последняя версия."
+        kb.button(text="🔁 Переустановить", callback_data="updy")
+    else:
+        state = "🆕 Есть обновление." if remote else "⚠️ Не удалось узнать версию на GitHub — можно попробовать обновиться."
+        kb.button(text="🔄 Обновить сейчас", callback_data="updy")
+    kb.button(text="◀ Админ", callback_data="adm")
+    kb.adjust(1)
+    commit = ""
+    if info.get("sha"):
+        commit = f"\nПоследний коммит: <code>{info['sha']}</code> — {esc(info.get('message') or '')}"
+    text = (
+        f"🔄 <b>Обновление бота</b>\n{LINE}\n"
+        f"Сейчас работает: <b>{BOT_VERSION}</b>\n"
+        f"На GitHub: <b>{esc(remote or '—')}</b>{commit}\n\n{state}\n\n"
+        "<i>Бот скачает код своей ветки с GitHub, проверит, что он запускается, заменит файлы и перезапустится "
+        "(10–30 секунд). База, медиа и переменные не трогаются. Если код не запустится — бот останется на старой версии.</i>"
+    )
+    await show(cb, text, kb.as_markup())
+
+
+@router.callback_query(F.data == "updy")
+async def update_now(cb: CallbackQuery, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await safe(cb.answer, "Обновляю…")
+    if isinstance(cb.message, Message):
+        await safe(cb.message.edit_text, "⏳ Скачиваю и проверяю новую версию…")
+    try:
+        version = await updater.download_and_apply()
+    except updater.UpdateError as e:
+        log.warning("self-update failed: %s", e)
+        await safe(cb.bot.send_message, cb.from_user.id, f"⚠️ Обновление не применено: {esc(str(e))}\nБот работает на старой версии.")
+        return
+    except Exception as e:
+        log.exception("self-update failed")
+        await safe(cb.bot.send_message, cb.from_user.id, f"⚠️ Обновление не применено: {esc(str(e))[:300]}\nБот работает на старой версии.")
+        return
+    await db.kv_set("update_pending", json.dumps({"admin": cb.from_user.id, "version": version}))
+    log.info("self-update to %s by admin %s, restarting", version, cb.from_user.id)
+    await safe(cb.bot.send_message, cb.from_user.id,
+               f"✅ Код обновлён до <b>{esc(version)}</b>. Перезапускаюсь — через 10–30 секунд пришлю подтверждение.")
+    await updater.request_restart()
 
 
 @router.callback_query(F.data == "adm")

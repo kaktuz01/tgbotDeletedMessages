@@ -21,6 +21,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from . import achievements as ach
+from . import updater
 from .backup import backup_loop
 from .channel import channel_loop
 from .reminders import reminder_loop
@@ -431,14 +432,17 @@ async def main():
     task2 = asyncio.create_task(reminder_loop(bot, db))
     task3 = asyncio.create_task(channel_loop(bot, db))
     task4 = asyncio.create_task(ach.achievements_loop(bot, db))
+    task5 = asyncio.create_task(updater.after_start(bot, db, ADMINS))
+    updater.attach(dp)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
-        task.cancel()
-        task2.cancel()
-        task3.cancel()
-        task4.cancel()
+        for t in (task, task2, task3, task4, task5):
+            t.cancel()
         await db.close()
+        await bot.session.close()
+    if updater.restart_requested:  # self-update: start the new code in this same process
+        updater.exec_restart()
 
 
 if __name__ == "__main__":
