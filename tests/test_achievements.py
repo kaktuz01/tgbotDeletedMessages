@@ -182,6 +182,33 @@ async def main():
 
     # ---- screens ----
     c = await feed(**cbq("ach"))
+    bl = sent(c, "EditMessageText")[0]["rich_message"]["blocks"]
+    assert [b["type"] for b in bl] == ["heading", "paragraph", "blockquote", "details", "details", "details", "footer"], bl
+    assert "Совсем скоро" in str(bl[2]) and len(bl[2]["blocks"]) == 7, "three nearest goals: a title and a bar each"
+    assert len(bl[3]["blocks"][0]["cells"]) == 1 + len(A.TIERED) and bl[3]["blocks"][0]["cells"][2][2]["text"] == "61\u00a0/\u00a0100"
+    assert "Ниндзя" in str(bl[4]) and "4 из 4" in bl[4]["summary"]
+    # under a photo card the screen comes as a new message
+    u = cbq("ach")
+    u["callback_query"]["message"].pop("text")
+    u["callback_query"]["message"]["photo"] = [{"file_id": "x", "file_unique_id": "y", "width": 1, "height": 1}]
+    c = await feed(**u)
+    assert sent(c, "SendRichMessage", 10) and not sent(c, "EditMessageText"), c
+    # a new user: secrets are not given away, goals to start with
+    fresh = await A.progress_rows(db, 4242)
+    fb = str(A.progress_blocks(fresh))
+    assert "С чего начать" in fb and "🔒 ???" in fb and "Ниндзя" not in fb and "быстрее чем" not in fb, fb
+    # the caption of a new tier says how far the next one is
+    async def cap_of(tier, value):
+        CALLS.clear()
+        a = next(x for x in A.TIERED if x[0] == "detective")
+        await A.notify(bot, db, 10, [{"id": "detective", "name": a[1], "what": a[2], "tier": tier, "old": tier - 1,
+                                      "value": value, "steps": a[4], "days": 3}], 3, False)
+        return sent(CALLS, "SendPhoto", 10)[0]["caption"]
+    assert "До ступени VI осталось 150" in await cap_of(5, 100)
+    assert "последняя ступень" in await cap_of(8, 1000)
+    await db.toggle_setting(10, "rich_view")       # the old look
+    c = await feed(**cbq("ach"))
+    await db.toggle_setting(10, "rich_view")
     t = sent(c, "EditMessageText")[0]["text"]
     assert "Открыто:" in t and "Детектив IV" in t and "до V: 61/100" in t and "Ниндзя" in t and "Секретные</b>: 4 из 4" in t, t
     c = await feed(**cbq("achc"))

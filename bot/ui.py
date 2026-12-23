@@ -181,6 +181,20 @@ async def show(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup, alert: st
     await safe(cb.answer, alert)
 
 
+async def show_rich(cb: CallbackQuery, db: DB, blocks: list[dict], kb: InlineKeyboardMarkup, alert: str | None = None) -> bool:
+    """Like show(), but as a rich message. False: the new look is off or Telegram refused, call show() instead."""
+    if not isinstance(cb.message, Message) or not (await db.get_settings(cb.from_user.id))["rich_view"]:
+        return False
+    chat = cb.message.chat.id
+    if cb.message.text or getattr(cb.message, "rich_message", None):
+        ok = await rich.edit(cb.bot, chat, cb.message.message_id, blocks, reply_markup=kb)
+    else:  # under a photo (an achievement card): a new message
+        ok = await rich.send(cb.bot, chat, blocks, reply_markup=kb)
+    if ok:
+        await safe(cb.answer, alert)
+    return ok
+
+
 ONBOARDING = (
     "🔌 <b>Подключение за 30 секунд</b>\n"
     "1️⃣ Настройки Telegram → <i>Telegram для бизнеса</i> → <i>Чат-боты</i>\n"
@@ -372,7 +386,8 @@ async def achievements_view(cb: CallbackQuery, db: DB):
     if not await _ach_access(cb, db):
         return
     p = await ach.progress_rows(db, cb.from_user.id)
-    await show(cb, ach.progress_text(p), _ach_kb())
+    if not await show_rich(cb, db, ach.progress_blocks(p), _ach_kb()):
+        await show(cb, ach.progress_text(p), _ach_kb())
 
 
 @router.callback_query(F.data == "achc")
@@ -416,8 +431,7 @@ async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
     kb.adjust(1)
     text = (f"🏅 <b>Топ Сейвика</b>\n{LINE}\n" + ("\n".join(lines) if lines else "Пока никого — станьте первым!")
             + you + "\n\n<i>Очки = число открытых ачивок (каждая ступень считается). При равенстве выше тот, кто набрал раньше.</i>")
-    if (board and isinstance(cb.message, Message) and (cb.message.text or getattr(cb.message, "rich_message", None))
-            and (await db.get_settings(uid))["rich_view"]):
+    if board:
         rows = []
         for i, r in enumerate(board[:10]):
             mine = r["user_id"] == uid
@@ -428,8 +442,7 @@ async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
         blocks.append(rich.p("Вы: ", rich.bold(f"{place}-е место"), f" · {pts} {plural(pts, 'ачивка', 'ачивки', 'ачивок')}")
                       if nick else rich.p("Вы пока не в топе. Участие анонимное: видны только ник и число ачивок."))
         blocks.append(rich.footer("Каждая ступень считается. При равенстве выше тот, кто набрал раньше."))
-        if await rich.edit(cb.bot, cb.message.chat.id, cb.message.message_id, blocks, reply_markup=kb.as_markup()):
-            await safe(cb.answer, alert)
+        if await show_rich(cb, db, blocks, kb.as_markup(), alert):
             return
     await show(cb, text, kb.as_markup(), alert)
 

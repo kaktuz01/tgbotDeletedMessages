@@ -11,6 +11,7 @@ from aiogram import Bot
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from PIL import Image, ImageDraw
 
+from . import rich
 from .billing import ADMINS, status
 from .channel import _bg
 from .db import DB
@@ -46,6 +47,8 @@ SINGLE = [
     ("cleanup", "cleanup", "Генеральная уборка", "собеседник удалил 20+ сообщений разом", "secret", "secret_cleanup"),
     ("mind", "mind", "Передумал", "одно сообщение изменили 3 раза", "secret", "secret_mind"),
 ]
+ICONS = {"keeper": "💾", "detective": "🕵️", "corrector": "✏️", "photo": "📸", "voice": "🎤", "chatter": "💬",
+         "company": "👥", "oldtimer": "⏳", "patron": "💎", "ambassador": "🤝", "explorer": "🧭"}
 TOTAL = sum(len(t[4]) for t in TIERED) + len(SINGLE)
 ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
 
@@ -151,7 +154,11 @@ async def notify(bot: Bot, db: DB, user_id: int, unlocked: list[dict], days: int
         u = unlocked[0]
         png = await asyncio.to_thread(render_unlock_card, u, me.username, days)
         what = u["what"] if u.get("single") else f"{u['what']}: {u['value']}"
-        cap = f"🏆 <b>Новая ачивка: {title_of(u)}</b>\n{what}{bonus}\n\nПерешлите карточку друзьям 😉"
+        goal = ""
+        if not u.get("single"):
+            goal = (f"\n\n<i>До ступени {ROMAN[u['tier'] + 1]} осталось {_num(u['steps'][u['tier']] - u['value'])}</i>"
+                    if u["tier"] < len(u["steps"]) else "\n\n<i>Это последняя ступень, выше только гордость 👑</i>")
+        cap = f"🏆 <b>Новая ачивка: {title_of(u)}</b>\n{what}{bonus}{goal}\n\nПерешлите карточку друзьям 😉"
     else:
         progress = await progress_rows(db, user_id)
         png = await asyncio.to_thread(render_profile_card, progress, me.username)
@@ -264,15 +271,13 @@ def progress_text(p: dict) -> str:
     lines = [f"🏆 <b>Ачивки</b>", "━━━━━━━━━━━━━━━━",
              f"Открыто: <b>{p['opened']}</b> из {p['total']}"
              + (f" · 🎁 получено бонусов: {p['days']} {plural(p['days'], 'день', 'дня', 'дней')}" if p["days"] else "")]
-    emoji = {"keeper": "💾", "detective": "🕵️", "corrector": "✏️", "photo": "📸", "voice": "🎤", "chatter": "💬",
-             "company": "👥", "oldtimer": "⏳", "patron": "💎", "ambassador": "🤝", "explorer": "🧭"}
     for r in p["rows"]:
         title = f"{r['name']} {ROMAN[r['tier']]}" if r["tier"] else r["name"]
         if r["next"] is None:
             tail = "максимальная ступень ✅"
         else:
             tail = f"до {ROMAN[r['tier'] + 1]}: {r['value']}/{r['next']}"
-        lines.append(f"\n{emoji[r['id']]} <b>{title}</b> · {r['tier']}/{r['max']}\n<code>{bar(r['value'], r['prev'], r['next'])}</code> {tail}")
+        lines.append(f"\n{ICONS[r['id']]} <b>{title}</b> · {r['tier']}/{r['max']}\n<code>{bar(r['value'], r['prev'], r['next'])}</code> {tail}")
     secrets = [s for s in p["singles"] if s["kind"] == "secret"]
     seasonal = [s for s in p["singles"] if s["kind"] == "seasonal"]
     sec_open = [s["name"] for s in secrets if s["done"]]
@@ -281,6 +286,48 @@ def progress_text(p: dict) -> str:
     lines.append("🎄 <b>Сезонные</b>: " + " · ".join(f"{s['name']} {'✅' if s['done'] else '—'}" for s in seasonal))
     lines.append("\n🎁 Бонус: III ступень +1 день, IV +2, V и выше +3, секретные и сезонные +1.")
     return "\n".join(lines)
+
+
+def _num(n: int) -> str:
+    return f"{n:,}".replace(",", "\u00a0")  # 3 900, never broken across lines
+
+
+def _done_share(r: dict) -> float:
+    return (r["value"] - r["prev"]) / max(1, r["next"] - r["prev"])
+
+
+def progress_blocks(p: dict) -> list[dict]:
+    """The achievements screen as a rich message: the nearest goals first, everything else collapsed."""
+    b = rich.bold
+    summary = ["Открыто ", b(f"{p['opened']} из {p['total']}")]
+    if p["days"]:
+        summary += [" · бонусом получено ", b(f"{p['days']}\u00a0{plural(p['days'], 'день', 'дня', 'дней')}")]
+    blocks = [rich.heading("🏆 Мои ачивки"), rich.p(*summary)]
+
+    goals = sorted((r for r in p["rows"] if r["next"] is not None), key=_done_share, reverse=True)
+    started = [r for r in goals if _done_share(r) > 0]
+    near = (started or goals)[:3]
+    if near:
+        inner = [rich.p(b("🎯 Совсем скоро" if started else "🎯 С чего начать"))]
+        for r in near:
+            inner.append(rich.p(f"{ICONS[r['id']]} ", b(r["name"]), f" → ступень {ROMAN[r['tier'] + 1]}"))
+            inner.append(rich.p(f"{bar(r['value'], r['prev'], r['next'])} {_num(r['value'])} из {_num(r['next'])}"))
+        blocks.append(rich.quote_block(inner))
+
+    table = [[f"{ICONS[r['id']]} {r['name']}", f"{ROMAN[r['tier']] or '—'} из {ROMAN[r['max']]}",
+              "✅" if r["next"] is None else f"{_num(r['value'])}\u00a0/\u00a0{_num(r['next'])}"] for r in p["rows"]]
+    blocks.append(rich.details("Все ачивки", [rich.table(["Ачивка", "Ступень", "Дальше"], table)]))
+    for kind, title in (("secret", "🤫 Секретные"), ("seasonal", "🎄 Сезонные")):
+        items = [x for x in p["singles"] if x["kind"] == kind]
+        lines = []
+        for x in sorted(items, key=lambda x: not x["done"]):
+            if x["done"]:
+                lines.append(rich.p("✅ ", b(x["name"]), f": {x['desc']}"))
+            else:  # a secret one must not be given away
+                lines.append(rich.p("🔒 ???" if kind == "secret" else f"🔒 {x['name']}"))
+        blocks.append(rich.details(f"{title}: {sum(x['done'] for x in items)} из {len(items)}", lines))
+    blocks.append(rich.footer("Бонус: ступень III +1 день, IV +2, V и выше +3, секретные и сезонные +1"))
+    return blocks
 
 
 # ---------------- cards ----------------
