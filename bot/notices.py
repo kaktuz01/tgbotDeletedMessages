@@ -1,0 +1,160 @@
+"""How notifications about deleted and edited messages look.
+
+Each one has a rich version and an ordinary HTML version: the latter is used when the user turned the new look off
+or Telegram refused the rich message. Telegram does not say WHO deleted a message, so the wording stays neutral.
+"""
+import difflib
+import re
+from datetime import datetime
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from . import rich
+from .util import esc, get_tz, plural, quote
+
+BULK_FROM = 3             # this many deletions at once are shown as one message
+BULK_CHARS = 25_000       # Telegram's limit is 32 768 characters in a rich message
+BULK_ROWS = 100
+TABLE_CHARS = 150         # longer edits don't fit two narrow columns on a phone
+KINDS = {
+    "photo": ("📷", "фото"), "video": ("🎬", "видео"), "voice": ("🎤", "голосовое"), "video_note": ("⭕", "кружок"),
+    "audio": ("🎵", "аудио"), "animation": ("🎞", "GIF"), "sticker": ("🏷", "стикер"), "document": ("📎", "файл"),
+}
+
+
+def split_name(full: str | None) -> tuple[str, str | None]:
+    """'Аня (@anya)' -> ('Аня', '@anya')"""
+    full = full or "?"
+    m = re.fullmatch(r"(.*?)\s*\((@\w+)\)", full, re.S)
+    return ((m.group(1) or m.group(2)), m.group(2)) if m else (full, None)
+
+
+def _short(name: str, limit: int = 40) -> str:
+    return name if len(name) <= limit else name[:limit - 1] + "…"
+
+
+def when(ts: int, ref: int) -> str:
+    """'в 21:14' on the same day as ref, otherwise with the date."""
+    d, r = datetime.fromtimestamp(ts, get_tz()), datetime.fromtimestamp(ref, get_tz())
+    if d.date() == r.date():
+        return f"в {d:%H:%M}"
+    return f"{d:%d.%m} в {d:%H:%M}" if d.year == r.year else f"{d:%d.%m.%Y} в {d:%H:%M}"
+
+
+def _who(row, own: bool) -> str:
+    return f"Вы, чат «{_short(row['chat_name'] or '?')}»" if own else _short(split_name(row["from_name"])[0])
+
+
+def _footer(row, own: bool, now: int, verb: str) -> str:
+    user = None if own else split_name(row["from_name"])[1]
+    return (f"{user} · " if user else "") + f"отправлено {when(row['date'], now)}, {verb} {when(now, now)}"
+
+
+def _chat_url(row, own: bool) -> str | None:
+    user = None if own else split_name(row["from_name"])[1]
+    return f"https://t.me/{user[1:]}" if user else None
+
+
+def keyboard(row, own: bool) -> InlineKeyboardMarkup:
+    """Buttons under an ordinary (not rich) notification."""
+    url = _chat_url(row, own)
+    line = [InlineKeyboardButton(text="💬 Открыть чат", url=url, style="primary")] if url else []
+    line.append(InlineKeyboardButton(text="🔕 Не следить", callback_data=f"qi:{row['chat_id']}:1"))
+    return InlineKeyboardMarkup(inline_keyboard=[line])
+
+
+def _buttons(row, own: bool) -> dict:
+    url = _chat_url(row, own)
+    items = [{"text": "💬 Открыть чат", "url": url, "style": "primary"}] if url else []
+    items.append({"text": "🔕 Не следить", "callback_data": f"qi:{row['chat_id']}:1"})
+    return rich.buttons(*items)
+
+
+# ---------------- one deleted message ----------------
+
+def _deleted_title(row, own: bool) -> str:
+    kind = KINDS.get(row["media_kind"])
+    what = f"{kind[1]} — удалено" if kind else "сообщение удалено"
+    return f"🗑 {_who(row, own)}: {what}"
+
+
+def deleted_blocks(row, own: bool, now: int) -> list[dict]:
+    return [rich.quote_block([
+        rich.p(rich.bold(_deleted_title(row, own))),
+        rich.quote_block(rich.text_blocks(row["text"])),
+        rich.p(rich.italic(_footer(row, own, now, "удалено"))),
+        _buttons(row, own),
+    ])]
+
+
+def deleted_html(row, own: bool, now: int, limit: int = 3000) -> str:
+    body = quote(row["text"], limit) + "\n" if row["text"] or not row["media_kind"] else ""
+    return f"<b>{esc(_deleted_title(row, own))}</b>\n{body}<i>{esc(_footer(row, own, now, 'удалено'))}</i>"
+
+
+# ---------------- many deleted at once ----------------
+
+def bulk_blocks(rows: list, owner_id: int, now: int) -> list[list[dict]]:
+    """Rich messages listing all the deleted rows; several if they don't fit into one. Texts are never cut."""
+    parts, cur, size = [], [], 0
+    for r in rows:
+        n = len(r["text"] or "") + 60
+        if cur and (size + n > BULK_CHARS or len(cur) >= BULK_ROWS):
+            parts.append(cur)
+            cur, size = [], 0
+        cur.append(r)
+        size += n
+    parts.append(cur)
+    partner = next((r for r in rows if r["from_id"] != owner_id), None)
+    ref = partner or rows[0]
+    n = len(rows)
+    title = f"🗑 {_who(ref, partner is None)}: удалено {n} {plural(n, 'сообщение', 'сообщения', 'сообщений')}"
+    out = []
+    for i, part in enumerate(parts, 1):
+        lines = []
+        for r in part:
+            icon, kind = KINDS.get(r["media_kind"], ("", ""))
+            media = f"{icon} {kind}" if kind else ""
+            text = " ".join((r["text"] or "").splitlines())
+            me = "Вы: " if partner is not None and r["from_id"] == owner_id else ""
+            stamp = when(r["date"], now).removeprefix("в ")
+            lines.append(rich.p(rich.bold(stamp), f" {me}{' · '.join(x for x in (media, text) if x) or '(пусто)'}"))
+        summary = "Показать сообщения" + (f" · часть {i} из {len(parts)}" if len(parts) > 1 else "")
+        blocks = [rich.heading(title), rich.details(summary, lines)]
+        if i == len(parts):
+            blocks += [rich.footer(f"Удалено {when(now, now)}"), _buttons(ref, partner is None)]
+        out.append(blocks)
+    return out
+
+
+# ---------------- edits ----------------
+
+def _marked(old: str, new: str):
+    """The new text with changed words in bold (plain if nearly everything changed)."""
+    a, b = re.findall(r"\S+|\s+", old), re.findall(r"\S+|\s+", new)
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if m.ratio() < 0.4:
+        return new
+    out = []
+    for op, _, _, j1, j2 in m.get_opcodes():
+        piece = "".join(b[j1:j2])
+        if piece:
+            out.append(piece if op == "equal" or not piece.strip() else rich.bold(piece))
+    return out or new
+
+
+def edited_blocks(row, new_text: str | None, own: bool, now: int) -> list[dict]:
+    old, new = row["text"] or "", new_text or ""
+    if old and new and max(len(old), len(new)) <= TABLE_CHARS and "\n" not in old + new:
+        body = [rich.table(["Было", "Стало"], [[old, _marked(old, new)]])]
+    else:
+        body = [rich.p(rich.bold("Было")), rich.quote_block(rich.text_blocks(old), expandable=len(old) > 300),
+                rich.p(rich.bold("Стало")), rich.quote_block(rich.text_blocks(new), expandable=len(new) > 300)]
+    return [rich.heading(f"✏️ {_who(row, own)}: сообщение изменено"), *body,
+            rich.footer(_footer(row, own, now, "изменено")), _buttons(row, own)]
+
+
+def edited_html(row, new_text: str | None, own: bool, now: int) -> str:
+    return (f"<b>✏️ {esc(_who(row, own))}: сообщение изменено</b>\n"
+            f"<b>Было:</b>\n{quote(row['text'], 1500)}\n<b>Стало:</b>\n{quote(new_text, 1500)}\n"
+            f"<i>{esc(_footer(row, own, now, 'изменено'))}</i>")

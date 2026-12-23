@@ -21,7 +21,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from . import achievements as ach
-from . import updater
+from . import notices, rich, updater
 from .backup import backup_loop
 from .channel import channel_loop
 from .reminders import reminder_loop
@@ -33,7 +33,7 @@ from .safe import safe
 from .ui import quick_ignore_kb, sub_kb
 from .ui import register_middlewares
 from .ui import router as ui_router
-from .util import esc, fmt_date, fmt_ts, full_name, quote
+from .util import esc, fmt_date, fmt_ts, full_name
 
 load_dotenv()
 log = logging.getLogger("bot")
@@ -285,45 +285,66 @@ async def on_edited(msg: Message, bot: Bot, db: DB):
             if not (await status(db, conn["user_id"]))[0]:
                 await nudge(bot, db, conn, 1)
             else:
-                await safe(
-                    bot.send_message,
-                    conn["user_chat_id"],
-                    f"✏️ <b>Сообщение изменено</b>\n"
-                    f"👤 {esc(old['from_name'])}\n🕒 {fmt_ts(old['date'])}\n\n"
-                    f"<b>Было:</b>\n{quote(old['text'], 1500)}\n"
-                    f"<b>Стало:</b>\n{quote(new_text, 1500)}",
-                    reply_markup=quick_ignore_kb(msg.chat.id, False),
-                )
+                now, chat = int(time.time()), conn["user_chat_id"]
+                if not (s["rich_view"] and await rich.send(bot, chat, notices.edited_blocks(old, new_text, own, now))):
+                    await safe(bot.send_message, chat, notices.edited_html(old, new_text, own, now),
+                               reply_markup=notices.keyboard(old, own))
     await store(bot, db, msg)
     ach.request_check(bot, db, conn["user_id"])
 
 
-async def notify_deleted(bot: Bot, owner: int, row):
-    header = (
-        f"🗑 <b>Сообщение удалено</b>\n"
-        f"💬 Чат: {esc(row['chat_name'])}\n"
-        f"✍️ Автор: {esc(row['from_name'])}\n"
-        f"🕒 Отправлено: {fmt_ts(row['date'])}"
-    )
-    markup = quick_ignore_kb(row["chat_id"], False)
-    kind, path = row["media_kind"], row["media_path"]
-    sender = MEDIA.get(kind)
+def _media_source(row):
+    """(bot method name, file) to resend the media of a saved message, or Nones."""
+    sender, path = MEDIA.get(row["media_kind"]), row["media_path"]
     # prefer the local copy; if it is not downloaded (yet), resend by Telegram file_id
-    if path and Path(path).exists():
-        src = FSInputFile(path)
-    else:
-        src = row["media_file_id"]
-    if sender and src:
-        if kind in ("video_note", "sticker"):
-            await safe(bot.send_message, owner, header, reply_markup=markup)
-            if await safe(getattr(bot, sender), owner, src) is None:
-                await safe(bot.send_message, owner, "⚠️ Не удалось отправить файл.")
+    src = FSInputFile(path) if path and Path(path).exists() else row["media_file_id"]
+    return (sender, src) if sender and src else (None, None)
+
+
+async def notify_deleted(bot: Bot, chat: int, row, own: bool, rich_view: bool, now: int):
+    markup = notices.keyboard(row, own)
+    kind = row["media_kind"]
+    sender, src = _media_source(row)
+    if sender:
+        if kind in ("video_note", "sticker"):  # these can't have a caption
+            await safe(bot.send_message, chat, notices.deleted_html(row, own, now), reply_markup=markup)
+            if await safe(getattr(bot, sender), chat, src) is None:
+                await safe(bot.send_message, chat, "⚠️ Не удалось отправить файл.")
             return
-        caption = header + (f"\n\n{quote(row['text'], 700)}" if row["text"] else "")
-        if await safe(getattr(bot, sender), owner, src, caption=caption, reply_markup=markup):
+        caption = notices.deleted_html(row, own, now, limit=700)
+        if await safe(getattr(bot, sender), chat, src, caption=caption, reply_markup=markup):
             return
-    body = f"\n\n{quote(row['text'], 3000)}" if row["text"] else f"\n\n<i>[{esc(kind or 'нет текста')}]</i>"
-    await safe(bot.send_message, owner, header + body, reply_markup=markup)
+    if rich_view and row["text"] and not kind and await rich.send(bot, chat, notices.deleted_blocks(row, own, now)):
+        return
+    lost = "\n⚠️ Не удалось отправить файл." if kind else ""
+    await safe(bot.send_message, chat, notices.deleted_html(row, own, now) + lost, reply_markup=markup)
+
+
+async def notify_deleted_many(bot: Bot, chat: int, rows: list, owner: int, rich_view: bool, now: int):
+    """Many deletions at once: one collapsible list, then the media files without a sound."""
+    if rich_view and len(rows) >= notices.BULK_FROM:
+        parts = notices.bulk_blocks(rows, owner, now)
+        shown = 0
+        for i, blocks in enumerate(parts):
+            if not await rich.send(bot, chat, blocks, disable_notification=i > 0):
+                break
+            shown += 1
+        if shown == len(parts):
+            for row in rows:
+                sender, src = _media_source(row)
+                if not sender:
+                    continue
+                stamp = notices.when(row["date"], now)
+                extra = {} if row["media_kind"] in ("video_note", "sticker") else {"caption": f"🗑 Отправлено {stamp}"}
+                if await safe(getattr(bot, sender), chat, src, disable_notification=True, **extra) is None:
+                    await safe(bot.send_message, chat, f"⚠️ Не удалось отправить файл, отправленный {stamp}.",
+                               disable_notification=True)
+            return
+    for row in rows:
+        try:
+            await notify_deleted(bot, chat, row, row["from_id"] == owner, rich_view, now)
+        except Exception:
+            log.exception("failed to notify about deleted message %s", row["message_id"])
 
 
 @router.deleted_business_messages()
@@ -349,7 +370,7 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
         return
     active = (await status(db, conn["user_id"]))[0]
     missing = hidden = 0
-    found = []
+    found, to_show = [], []
     for mid in event.message_ids:
         try:
             row = await db.get_message(cid, event.chat.id, mid)
@@ -359,11 +380,13 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
             found.append((mid, row["from_id"] == conn["user_id"]))
             if row["from_id"] != conn["user_id"] or s["notify_own"]:
                 if active:
-                    await notify_deleted(bot, conn["user_chat_id"], row)
+                    to_show.append(row)
                 else:
                     hidden += 1
         except Exception:
-            log.exception("failed to notify about deleted message %s", mid)
+            log.exception("failed to read deleted message %s", mid)
+    if to_show:
+        await notify_deleted_many(bot, conn["user_chat_id"], to_show, conn["user_id"], bool(s["rich_view"]), now_ts)
     log.info(
         "  in db: %s (id, own)=%s; not in db: %s; shown_notification=%s",
         len(found), found, missing, bool(active and s["notify_unknown"]) if missing else "n/a",

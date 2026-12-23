@@ -26,7 +26,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import achievements as ach
-from . import updater
+from . import rich, updater
 from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
@@ -101,6 +101,7 @@ SETTING_LABELS = {
     "notify_edited": "Уведомлять об изменённых",
     "notify_own": "Также про мои сообщения",
     "notify_unknown": "Удаления, которых нет в базе",
+    "rich_view": "Новое оформление",
     "backup_daily": "Ежедневный бэкап базы",
 }
 
@@ -173,7 +174,7 @@ def quick_ignore_kb(chat_id: int, ignored: bool) -> InlineKeyboardMarkup:
 
 async def show(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup, alert: str | None = None):
     if isinstance(cb.message, Message):
-        if cb.message.text is None:  # a photo (e.g. the year card): send a new message instead
+        if cb.message.text is None and getattr(cb.message, "rich_message", None) is None:  # a photo (e.g. the year card): send a new message instead
             await safe(cb.message.answer, text, reply_markup=kb)
         else:
             await safe(cb.message.edit_text, text, reply_markup=kb)
@@ -415,6 +416,21 @@ async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
     kb.adjust(1)
     text = (f"🏅 <b>Топ Сейвика</b>\n{LINE}\n" + ("\n".join(lines) if lines else "Пока никого — станьте первым!")
             + you + "\n\n<i>Очки = число открытых ачивок (каждая ступень считается). При равенстве выше тот, кто набрал раньше.</i>")
+    if (board and isinstance(cb.message, Message) and (cb.message.text or getattr(cb.message, "rich_message", None))
+            and (await db.get_settings(uid))["rich_view"]):
+        rows = []
+        for i, r in enumerate(board[:10]):
+            mine = r["user_id"] == uid
+            label = f"{r['nick']} (вы)" if mine else r["nick"]
+            rows.append([medals[i] if i < 3 else str(i + 1),
+                         rich.bold(label) if mine else label, rich.bold(str(r["pts"])) if mine else str(r["pts"])])
+        blocks = [rich.heading("🏅 Топ Сейвика"), rich.table(["Место", "Ник", "Ачивки"], rows, striped=True)]
+        blocks.append(rich.p("Вы: ", rich.bold(f"{place}-е место"), f" · {pts} {plural(pts, 'ачивка', 'ачивки', 'ачивок')}")
+                      if nick else rich.p("Вы пока не в топе. Участие анонимное: видны только ник и число ачивок."))
+        blocks.append(rich.footer("Каждая ступень считается. При равенстве выше тот, кто набрал раньше."))
+        if await rich.edit(cb.bot, cb.message.chat.id, cb.message.message_id, blocks, reply_markup=kb.as_markup()):
+            await safe(cb.answer, alert)
+            return
     await show(cb, text, kb.as_markup(), alert)
 
 
@@ -659,7 +675,8 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
     await show(
         cb,
         f"⚙️ <b>Настройки</b>\n{LINE}\nНажмите на пункт, чтобы включить или выключить.\n"
-        "📦 Бэкап приходит файлом раз в сутки и содержит только ваши данные.",
+        "📦 Бэкап приходит файлом раз в сутки и содержит только ваши данные.\n"
+        "✨ Если вместо уведомлений Telegram просит обновиться, обновите приложение или выключите «Новое оформление».",
         kb.as_markup(),
         alert,
     )

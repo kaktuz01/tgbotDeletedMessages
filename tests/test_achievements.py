@@ -219,8 +219,14 @@ async def main():
     assert "занят" in sent(c, "SendMessage", 99)[0]["text"], "nicknames are unique, case-insensitive"
     await feed(**txt(53, ADMIN, "Morpheus"))
     c = await feed(**cbq("top"))
+    rm = sent(c, "EditMessageText")[0]["rich_message"]["blocks"]
+    cells = rm[1]["cells"]
+    assert rm[1]["type"] == "table" and "Агент Смит (вы)" in str(cells[1]) and "Morpheus" in str(cells[2]) and "1-е место" in str(rm), rm
+    await db.toggle_setting(10, "rich_view")       # the old look
+    c = await feed(**cbq("top"))
     t = sent(c, "EditMessageText")[0]["text"]
     assert "🥇 Агент Смит" in t and "Morpheus" in t and "1-е место" in t, t
+    await db.toggle_setting(10, "rich_view")
     c = await feed(**cbq("nk"))
     assert any("Недостаточно" in str(d) for k, d in c if k == "AnswerCallbackQuery")
     c = await feed(**cbq("nk", ADMIN))

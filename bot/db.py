@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS settings (
     notify_own INTEGER NOT NULL DEFAULT 0,
     backup_daily INTEGER NOT NULL DEFAULT 0,
     last_backup INTEGER NOT NULL DEFAULT 0,
-    notify_unknown INTEGER NOT NULL DEFAULT 0
+    notify_unknown INTEGER NOT NULL DEFAULT 0,
+    rich_view INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS ignored (
     user_id INTEGER NOT NULL,
@@ -147,7 +148,7 @@ CREATE TABLE IF NOT EXISTS top_nicks (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_top_nick_key ON top_nicks (nick_key);
 """
 
-SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "backup_daily")
+SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "rich_view", "backup_daily")
 
 
 class DB:
@@ -162,6 +163,7 @@ class DB:
         # migration for databases created before media_file_id existed
         await self._ensure_column("messages", "media_file_id", "TEXT")
         await self._ensure_column("settings", "notify_unknown", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("settings", "rich_view", "INTEGER NOT NULL DEFAULT 1")
         for col, ddl in (
             ("kb_msg_id", "INTEGER"),               # the only message that carries "question solved"
             ("opened_at", "INTEGER NOT NULL DEFAULT 0"),
