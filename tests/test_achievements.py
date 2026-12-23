@@ -130,6 +130,36 @@ async def main():
     assert (await db.get_access(10))["paid_until"] == before + 86400
     print("achievements: single unlock -> own card with the bonus: ok")
 
+    # ---- message effects: fire for rare ones, confetti otherwise; a refused effect must not lose the card ----
+    assert ph[0]["message_effect_id"] == A.EFFECT_FIRE
+    assert A.effect_for([{"id": "keeper", "tier": 1}]) == A.EFFECT_PARTY
+    assert A.effect_for([{"id": "keeper", "tier": 5}]) == A.EFFECT_FIRE
+    from aiogram.exceptions import TelegramBadRequest
+    real = bot.session.make_request
+
+    async def refuse(b, method, timeout=None):
+        if getattr(method, "message_effect_id", None):
+            raise TelegramBadRequest(method=method, message="Bad Request: EFFECT_ID_INVALID")
+        return await real(b, method, timeout)
+
+    bot.session.make_request = refuse
+    CALLS.clear()
+    await A.notify(bot, db, 10, u, 1, False)
+    bot.session.make_request = real
+    ph = sent(CALLS, "SendPhoto", 10)
+    assert len(ph) == 1 and "message_effect_id" not in ph[0] and "Ниндзя" in ph[0]["caption"], CALLS
+    print("achievements: effects, and the card still arrives if Telegram refuses one: ok")
+
+    # ---- coloured buttons ----
+    from bot import ui, reminders
+    def styles(kb):
+        return {b.callback_data: getattr(b, "style", None) for r in kb.inline_keyboard for b in r}
+    assert styles(ui.sub_kb("paid"))["pay"] == "success" and styles(reminders._kb())["pay"] == "success"
+    assert styles(ui.main_kb(10))["sub"] == "success" and styles(ui.main_kb(10))["c:0"] is None
+    c = await feed(**cbq("dlq"))
+    assert "'style': 'danger'" in str(sent(c, "EditMessageText")[0]["reply_markup"])
+    print("buttons: green for paying, red for deleting, plain for the rest: ok")
+
     # ---- secrets from the clock and from big clean-ups ----
     from datetime import datetime
     from zoneinfo import ZoneInfo

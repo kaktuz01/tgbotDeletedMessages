@@ -124,9 +124,20 @@ async def evaluate(bot: Bot, db: DB, user_id: int, now: int | None = None) -> li
 
 def _kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🏆 Все ачивки", callback_data="ach"),
+        [InlineKeyboardButton(text="🏆 Все ачивки", callback_data="ach", style="primary"),
          InlineKeyboardButton(text="🏅 Топ", callback_data="top")],
     ])
+
+
+# Telegram's free message effects: a full-screen animation when the message arrives (private chats only)
+EFFECT_PARTY = "5046509860389126442"  # 🎉
+EFFECT_FIRE = "5104841245755180586"   # 🔥
+
+
+def effect_for(unlocked: list[dict]) -> str:
+    """Fire for the rare ones (secret achievements, tier V and above), confetti for the rest."""
+    rare = any(u.get("kind") == "secret" or (not u.get("single") and u["tier"] >= 5) for u in unlocked)
+    return EFFECT_FIRE if rare else EFFECT_PARTY
 
 
 def title_of(u: dict) -> str:
@@ -150,8 +161,12 @@ async def notify(bot: Bot, db: DB, user_id: int, unlocked: list[dict], days: int
         head = (f"🏆 <b>У вас уже {len(unlocked)} {plural(len(unlocked), 'ачивка', 'ачивки', 'ачивок')}!</b>"
                 if initial else f"🏆 <b>Новые ачивки: {len(unlocked)}</b>")
         cap = head + "\n" + "\n".join(lines) + bonus
-    await safe(bot.send_photo, user_id, BufferedInputFile(png, filename="achievement.png"),
-               caption=cap[:1024], reply_markup=_kb())
+    async def send(**effect):
+        return await safe(bot.send_photo, user_id, BufferedInputFile(png, filename="achievement.png"),
+                          caption=cap[:1024], reply_markup=_kb(), **effect)
+
+    if await send(message_effect_id=effect_for(unlocked)) is None:
+        await send()  # Telegram refused the effect: the card itself matters more
 
 
 # ---------------- triggers ----------------

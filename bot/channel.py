@@ -210,7 +210,7 @@ def post_markup(post: dict, bot_username: str) -> InlineKeyboardMarkup | None:
     if not label:
         return None
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=label, url=f"https://t.me/{bot_username}?start=src_channel")
+        InlineKeyboardButton(text=label, url=f"https://t.me/{bot_username}?start=src_channel", style="primary")
     ]])
 
 

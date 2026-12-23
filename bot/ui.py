@@ -107,20 +107,20 @@ def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboar
     kb = InlineKeyboardBuilder()
     layout = []
     if not connected:
-        kb.button(text="🔌 Проверить подключение", callback_data="chk")
+        kb.button(text="🔌 Проверить подключение", callback_data="chk", style="success")
         layout.append(1)
     kb.button(text="💬 Чаты", callback_data="c:0")
     kb.button(text="⚙️ Настройки", callback_data="s")
     kb.button(text="📦 Бэкап", callback_data="bk")
     kb.button(text="🆘 Помощь", callback_data="h")
-    kb.button(text="💎 Подписка", callback_data="sub")
+    kb.button(text="💎 Подписка", callback_data="sub", style="success")
     kb.button(text="🎁 Пригласить друга", callback_data="ref")
     kb.button(text="🏆 Ачивки", callback_data="ach")
     kb.button(text="🏅 Топ", callback_data="top")
     layout += [2, 2, 2, 2]
     year = recap_year()
     if year:  # December and January
-        kb.button(text=f"🎉 Итоги {year}", callback_data="yr")
+        kb.button(text=f"🎉 Итоги {year}", callback_data="yr", style="primary")
         layout.append(1)
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
@@ -357,7 +357,7 @@ async def _ach_access(cb: CallbackQuery, db: DB) -> bool:
 
 def _ach_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="🖼 Моя карточка", callback_data="achc")
+    kb.button(text="🖼 Моя карточка", callback_data="achc", style="primary")
     kb.button(text="🏅 Топ", callback_data="top")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(2, 1)
@@ -407,7 +407,7 @@ async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
         kb.button(text="🚪 Выйти из топа", callback_data="topl")
     else:
         you = ("\n\nВы пока не в топе. Участие анонимное: видны только ваш ник и число ачивок.")
-        kb.button(text="🏅 Участвовать", callback_data="topj")
+        kb.button(text="🏅 Участвовать", callback_data="topj", style="success")
     kb.button(text="🏆 Мои ачивки", callback_data="ach")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
@@ -511,7 +511,7 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
         f"По моей ссылке +{REF_DAYS_TEXT} бесплатно 👇"
     )
     kb = InlineKeyboardBuilder()
-    kb.button(text="📤 Поделиться ссылкой", url=f"https://t.me/share/url?url={urlquote(link)}&text={urlquote(share_text)}")
+    kb.button(text="📤 Поделиться ссылкой", url=f"https://t.me/share/url?url={urlquote(link)}&text={urlquote(share_text)}", style="primary")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     text = (
@@ -565,7 +565,7 @@ async def render_chat(cb: CallbackQuery, db: DB, chat_id: int, alert: str | None
     ignored = await db.is_ignored(uid, chat_id)
     kb = InlineKeyboardBuilder()
     kb.button(text="📄 Последние 100", callback_data=f"x:{chat_id}:100")
-    kb.button(text="📚 Вся история", callback_data=f"x:{chat_id}:all")
+    kb.button(text="📚 Вся история", callback_data=f"x:{chat_id}:all", style="primary")
     kb.button(text="🗑 Только удалённые", callback_data=f"x:{chat_id}:del")
     kb.button(
         text="🔔 Снова следить" if ignored else "🔕 Игнорировать чат",
@@ -651,7 +651,7 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
         kb.button(text=f"{'✅' if s[field] else '❌'} {label}", callback_data=f"t:{field}")
     n = len(await db.ignored_list(uid))
     kb.button(text=f"🚫 Игнорируемые чаты ({n})", callback_data="il")
-    kb.button(text="🗑 Удалить мои данные", callback_data="dlq")
+    kb.button(text="🗑 Удалить мои данные", callback_data="dlq", style="danger")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     await show(
@@ -666,7 +666,7 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
 @router.callback_query(F.data == "dlq")
 async def delete_data_ask(cb: CallbackQuery):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🗑 Да, удалить всё", callback_data="dly")
+    kb.button(text="🗑 Да, удалить всё", callback_data="dly", style="danger")
     kb.button(text="◀ Отмена", callback_data="s")
     kb.adjust(1)
     await show(
@@ -774,6 +774,7 @@ def sub_kb(kind: str = "none") -> InlineKeyboardMarkup:
         kb.button(
             text=f"⭐ {'Продлить' if kind == 'paid' else 'Оплатить'} на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐",
             callback_data="pay",
+            style="success",
         )
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
@@ -960,7 +961,7 @@ async def payments_view(cb: CallbackQuery, db: DB):
 
 def _refund_confirm(p: dict):
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"↩️ Да, вернуть {p['stars']} ⭐", callback_data=f"ry:{p['id']}")
+    kb.button(text=f"↩️ Да, вернуть {p['stars']} ⭐", callback_data=f"ry:{p['id']}", style="danger")
     kb.button(text="◀ Отмена", callback_data="pl")
     kb.adjust(1)
     text = (
@@ -1101,7 +1102,7 @@ async def _channel_screen(cb: CallbackQuery, db: DB, alert: str | None = None):
     items = channel_plan(waiting, now)
     counts = await db.channel_counts()
     if items:
-        kb.button(text=f"👁 Посмотреть посты ({len(items)})", callback_data="chp")
+        kb.button(text=f"👁 Посмотреть посты ({len(items)})", callback_data="chp", style="primary")
     kb.button(text="◀ Админ", callback_data="adm")
     kb.adjust(1)
     lines = [f"{when_text(slot) if slot else 'без даты'} — <b>{esc(p['title'])}</b>" for slot, p in items[:5]]
@@ -1144,8 +1145,8 @@ def _preview_kb(post: dict, slot: int | None, i: int, items: list, username: str
     if i < len(items) - 1:
         nav.append(Btn(text="▶", callback_data=f"cpv:{items[i + 1][1]['id']}"))
     rows.append(nav)
-    rows.append([Btn(text="🚀 Опубликовать", callback_data=f"cpp:{post['id']}"),
-                 Btn(text="🗑 Убрать", callback_data=f"cpd:{post['id']}")])
+    rows.append([Btn(text="🚀 Опубликовать", callback_data=f"cpp:{post['id']}", style="success"),
+                 Btn(text="🗑 Убрать", callback_data=f"cpd:{post['id']}", style="danger")])
     rows.append([Btn(text="✖️ Закрыть", callback_data="cpx")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1194,8 +1195,8 @@ async def channel_post_ask(cb: CallbackQuery):
     if not _admin_only(cb) or not isinstance(cb.message, Message):
         return
     pid = cb.data[4:]
-    yes = (Btn(text="🚀 Да, опубликовать в канал сейчас", callback_data=f"cpP:{pid}") if cb.data.startswith("cpp:")
-           else Btn(text="🗑 Да, убрать из очереди навсегда", callback_data=f"cpD:{pid}"))
+    yes = (Btn(text="🚀 Да, опубликовать в канал сейчас", callback_data=f"cpP:{pid}", style="success") if cb.data.startswith("cpp:")
+           else Btn(text="🗑 Да, убрать из очереди навсегда", callback_data=f"cpD:{pid}", style="danger"))
     await safe(cb.message.edit_reply_markup, reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[[yes], [Btn(text="◀ Отмена", callback_data=f"cpv:{pid}")]]))
 
@@ -1244,7 +1245,7 @@ async def update_view(cb: CallbackQuery):
         kb.button(text="🔁 Переустановить", callback_data="updy")
     else:
         state = "🆕 Есть обновление." if remote else "⚠️ Не удалось узнать версию на GitHub — можно попробовать обновиться."
-        kb.button(text="🔄 Обновить сейчас", callback_data="updy")
+        kb.button(text="🔄 Обновить сейчас", callback_data="updy", style="success")
     kb.button(text="◀ Админ", callback_data="adm")
     kb.adjust(1)
     commit = ""
@@ -1488,7 +1489,7 @@ def support_mode() -> str:
 
 def _close_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Вопрос решён", callback_data="spc")
+    kb.button(text="✅ Вопрос решён", callback_data="spc", style="success")
     return kb.as_markup()
 
 
@@ -1687,7 +1688,7 @@ async def _to_support(bot: Bot, db: DB, msg: Message) -> bool:
     for admin in ADMINS:
         if not t or not t["notified"]:
             kb = InlineKeyboardBuilder()
-            kb.button(text="✍️ Ответить", callback_data=f"spa:{u.id}")
+            kb.button(text="✍️ Ответить", callback_data=f"spa:{u.id}", style="primary")
             card = await safe(
                 bot.send_message, admin,
                 "📨 <b>Обращение в поддержку</b>\n" + await _user_card(db, u)

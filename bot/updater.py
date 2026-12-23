@@ -205,7 +205,7 @@ async def after_start(bot, db, admins) -> None:
     if remote and remote != __version__ and await db.kv_get("update_notified") != remote:
         await db.kv_set("update_notified", remote)
         kb = InlineKeyboardBuilder()
-        kb.button(text="🔄 Обновить бота", callback_data="upd")
+        kb.button(text="🔄 Обновить бота", callback_data="upd", style="success")
         for admin in admins:
             await safe(bot.send_message, admin,
                        f"🆕 На GitHub новая версия бота: <b>{remote}</b> (сейчас {__version__}).",

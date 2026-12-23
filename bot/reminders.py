@@ -17,8 +17,8 @@ DAY = 86400
 
 def _kb():
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"⭐ Продлить на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐", callback_data="pay")
-    kb.button(text=f"🎁 Пригласить друга (+{REF_DAYS_TEXT})", callback_data="ref")
+    kb.button(text=f"⭐ Продлить на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐", callback_data="pay", style="success")
+    kb.button(text=f"🎁 Пригласить друга (+{REF_DAYS_TEXT})", callback_data="ref", style="primary")
     kb.adjust(1)
     return kb.as_markup()
 
