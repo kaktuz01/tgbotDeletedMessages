@@ -104,7 +104,7 @@ async def main():
 
     # menu shows the recap button
     c = await feed(message={"message_id": 900, "date": 1, "chat": {"id": 10, "type": "private"}, "from": ME, "text": "/start"})
-    assert "yr" in [b["callback_data"] for r in sent(c, "SendMessage", 10)[0]["reply_markup"]["inline_keyboard"] for b in r]
+    assert "yr" in [b["callback_data"] for r in sent(c, "SendRichMessage", 10)[0]["reply_markup"]["inline_keyboard"] for b in r]
 
     # overall card
     c = await feed(**cbq("yr"))
@@ -138,7 +138,7 @@ async def main():
 
     # menu button from the card (photo) sends a new message
     c = await feed(**cbq("m", text=None))
-    assert sent(c, "SendMessage", 10) and not sent(c, "EditMessageText")
+    assert sent(c, "SendRichMessage", 10) and not sent(c, "EditMessageText")
 
     # a user without data
     NEW = {"id": 555, "is_bot": False, "first_name": "New"}

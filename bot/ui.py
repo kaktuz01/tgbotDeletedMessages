@@ -58,21 +58,6 @@ PAGE = 8
 CONTACT_URL = "https://t.me/kaktuz_01"
 LINE = "━━━━━━━━━━━━━━━━"
 
-START_TEXT = (
-    "💾 <b>Сейвик</b> — ничего не пропадёт\n"
-    f"{LINE}\n"
-    "Я сохраняю переписку из ваших личных чатов и присылаю то, что собеседник "
-    "удалил или изменил.\n\n"
-    "🗑 удалённые сообщения и медиа\n"
-    "✏️ правки: было → стало\n"
-    "🔥 одноразовые фото и видео\n"
-    "📚 история чатов файлом\n"
-    "📦 резервные копии\n"
-    f"{LINE}\n"
-    "{status}\n"
-    f"{LINE}\n"
-    "Выберите действие 👇"
-)
 HELP_TEXT = (
     "🆘 <b>Помощь</b>\n"
     f"{LINE}\n"
@@ -193,31 +178,74 @@ async def show_rich(cb: CallbackQuery, db: DB, blocks: list[dict], kb: InlineKey
     return ok
 
 
-ONBOARDING = (
-    "🔌 <b>Подключение за 30 секунд</b>\n"
-    "1️⃣ Настройки Telegram → <i>Telegram для бизнеса</i> → <i>Чат-боты</i>\n"
-    "2️⃣ Найдите этого бота и выберите его\n"
-    "3️⃣ Разрешите доступ к сообщениям и сохраните\n"
-    f"⭐ Нужен Telegram Premium · первые {TRIAL_DAYS} дня бесплатно"
-)
-
-
-async def menu_markup(db: DB, user_id: int) -> InlineKeyboardMarkup:
-    return main_kb(user_id, await db.has_connection(user_id, enabled_only=True))
-
-
-async def start_text(db: DB, user_id: int) -> str:
-    _, kind, until = await status(db, user_id)
-    connected = await db.has_connection(user_id, enabled_only=True)
-    text = START_TEXT.replace("{status}", describe(kind, until) if connected else ONBOARDING)
-    if not connected:
-        ref = await db.referral_of(user_id)
-        if ref and not ref["rewarded"]:
-            text += f"\n\n🎁 <i>Вас пригласил друг: после подключения вы оба получите +{REF_DAYS_TEXT}.</i>"
-    t = await db.ticket(user_id)
-    if t and t["is_open"]:
-        text += "\n\n✉️ <i>Открыто обращение в поддержку: ваши сообщения уходят туда. Завершить — «✅ Вопрос решён».</i>"
+async def _newcomer_text(bot: Bot, db: DB, user_id: int, kind: str, until: int) -> str:
+    """Not connected yet: what the bot is for and how to connect it. An ordinary message, so that any Telegram shows it."""
+    me = await bot.me()
+    text = (
+        "💾 <b>Сейвик: ничего не пропадёт</b>\n\n"
+        "Пришлю сообщения, фото и голосовые, которые собеседник удалил или изменил.\n\n"
+        "<blockquote><b>🔌 Подключение за 30 секунд</b>\n"
+        "1. Настройки Telegram → Telegram для бизнеса → Чат-боты\n"
+        f"2. Впишите @{me.username}\n"
+        "3. Разрешите доступ к сообщениям и сохраните</blockquote>\n"
+        + (f"<i>Первые {TRIAL_DAYS} дня бесплатно. Нужен Telegram Premium</i>" if kind == "none"
+           else f"{describe(kind, until)}\n<i>Нужен Telegram Premium</i>")
+    )
+    ref = await db.referral_of(user_id)
+    if ref and not ref["rewarded"]:
+        text += f"\n\n🎁 <i>Вас пригласил друг: после подключения вы оба получите +{REF_DAYS_TEXT}.</i>"
     return text
+
+
+async def start_screen(bot: Bot, db: DB, user_id: int) -> tuple[str, list[dict] | None, InlineKeyboardMarkup]:
+    """(ordinary text, rich blocks or None, keyboard) of the main screen: numbers for users, instructions for newcomers."""
+    active, kind, until = await status(db, user_id)
+    connected = await db.has_connection(user_id, enabled_only=True)
+    kb = main_kb(user_id, connected)
+    t = await db.ticket(user_id)
+    ticket = bool(t and t["is_open"])
+    ticket_html = ("\n\n✉️ <i>Открыто обращение в поддержку: ваши сообщения уходят туда. "
+                   "Завершить — «✅ Вопрос решён».</i>") if ticket else ""
+    if not connected:
+        return await _newcomer_text(bot, db, user_id, kind, until) + ticket_html, None, kb
+
+    p = await ach.progress_rows(db, user_id)
+    value = {r["id"]: r["value"] for r in p["rows"]}
+    saved, deleted, edited = (ach.num(value[k]) for k in ("keeper", "detective", "corrector"))
+    access = describe(kind, until)
+    note = goal = None
+    if kind == "expired":
+        note = "Переписка сохраняется, но уведомления закрыты до оплаты."
+    elif not value["detective"] and not value["corrector"]:
+        note = "Пока тихо. Пришлю, как только кто-нибудь удалит или изменит сообщение."
+    elif active:
+        goal = ach.nearest_goal(p)
+
+    text = (f"💾 <b>Сейвик на страже</b>\n{access}\n\n"
+            f"Сохранено сообщений: <b>{saved}</b>\nПоймано удалённых: <b>{deleted}</b>\nПоймано правок: <b>{edited}</b>")
+    blocks = [
+        rich.heading("💾 Сейвик на страже"),
+        rich.p(*(rich.bold(x) if i % 2 else x for i, x in enumerate(re.split(r"</?b>", access)) if x)),
+        rich.table(["Сохранено", "Удалено", "Изменено"], [[rich.bold(saved), rich.bold(deleted), rich.bold(edited)]]),
+    ]
+    if goal:
+        text += f"\n\n🎯 До ачивки <b>{goal[0]}</b> осталось {goal[1]}"
+        blocks.append(rich.p("🎯 До ачивки ", rich.bold(goal[0]), f" осталось {goal[1]}"))
+    if note:
+        text += f"\n\n<i>{note}</i>"
+        blocks.append(rich.p(rich.italic(note)))
+    if ticket:
+        blocks.append(rich.quote_block([
+            rich.p(rich.bold("✉️ Открыто обращение в поддержку")), rich.p("Ваши сообщения уходят туда"),
+            rich.buttons({"text": "✅ Вопрос решён", "callback_data": "spm", "style": "success"}),
+        ]))
+    return text + ticket_html, blocks, kb
+
+
+async def _show_start(cb: CallbackQuery, db: DB, alert: str | None = None):
+    text, blocks, kb = await start_screen(cb.bot, db, cb.from_user.id)
+    if not (blocks and await show_rich(cb, db, blocks, kb, alert)):
+        await show(cb, text, kb, alert)
 
 
 @router.message(CommandStart(), F.chat.type == "private")
@@ -232,7 +260,10 @@ async def start(msg: Message, db: DB, state: FSMContext | None = None, command: 
         if src and await db.set_source(msg.from_user.id, src, int(time.time())):
             log.info("new user %s from source %s", msg.from_user.id, src)
     uid = msg.from_user.id
-    await safe(msg.answer, await start_text(db, uid), reply_markup=await menu_markup(db, uid))
+    text, blocks, kb = await start_screen(msg.bot, db, uid)
+    if not (blocks and (await db.get_settings(uid))["rich_view"]
+            and await rich.send(msg.bot, msg.chat.id, blocks, reply_markup=kb)):
+        await safe(msg.answer, text, reply_markup=kb)
 
 
 async def _apply_referral(db: DB, user_id: int, raw: str):
@@ -257,14 +288,14 @@ async def noop(cb: CallbackQuery):
 
 @router.callback_query(F.data == "m")
 async def menu(cb: CallbackQuery, db: DB):
-    await show(cb, await start_text(db, cb.from_user.id), await menu_markup(db, cb.from_user.id))
+    await _show_start(cb, db)
 
 
 @router.callback_query(F.data == "chk")
 async def check_connection(cb: CallbackQuery, db: DB):
     uid = cb.from_user.id
     if await db.has_connection(uid, enabled_only=True):
-        await show(cb, await start_text(db, uid), await menu_markup(db, uid), "✅ Бот подключён и работает!")
+        await _show_start(cb, db, "✅ Бот подключён и работает!")
     else:
         await safe(
             cb.answer,
@@ -1652,6 +1683,13 @@ async def _close_ticket(bot: Bot, db: DB, user_id: int, by_user: bool):
     log.info("support ticket of %s closed by %s", user_id, "user" if by_user else "support")
     await safe(bot.send_message, user_id, _report(t, by_user), reply_markup=_rating_kb())
     return t
+
+
+@router.callback_query(F.data == "spm")
+async def support_close_from_menu(cb: CallbackQuery, bot: Bot, db: DB):
+    """The button inside the main screen: unlike "spc", the menu under the message must stay."""
+    closed = await _close_ticket(bot, db, cb.from_user.id, by_user=True)
+    await _show_start(cb, db, "Обращение закрыто" if closed else "Обращение уже закрыто")
 
 
 @router.callback_query(F.data == "spc")

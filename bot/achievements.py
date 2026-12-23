@@ -156,7 +156,7 @@ async def notify(bot: Bot, db: DB, user_id: int, unlocked: list[dict], days: int
         what = u["what"] if u.get("single") else f"{u['what']}: {u['value']}"
         goal = ""
         if not u.get("single"):
-            goal = (f"\n\n<i>До ступени {ROMAN[u['tier'] + 1]} осталось {_num(u['steps'][u['tier']] - u['value'])}</i>"
+            goal = (f"\n\n<i>До ступени {ROMAN[u['tier'] + 1]} осталось {num(u['steps'][u['tier']] - u['value'])}</i>"
                     if u["tier"] < len(u["steps"]) else "\n\n<i>Это последняя ступень, выше только гордость 👑</i>")
         cap = f"🏆 <b>Новая ачивка: {title_of(u)}</b>\n{what}{bonus}{goal}\n\nПерешлите карточку друзьям 😉"
     else:
@@ -288,12 +288,21 @@ def progress_text(p: dict) -> str:
     return "\n".join(lines)
 
 
-def _num(n: int) -> str:
+def num(n: int) -> str:
     return f"{n:,}".replace(",", "\u00a0")  # 3 900, never broken across lines
 
 
 def _done_share(r: dict) -> float:
     return (r["value"] - r["prev"]) / max(1, r["next"] - r["prev"])
+
+
+def nearest_goal(p: dict) -> tuple[str, str] | None:
+    """('Детектив V', '6'): the started tier that is closest to being reached."""
+    rows = [r for r in p["rows"] if r["next"] is not None and 0 < _done_share(r) < 1]  # 1: earned, about to be awarded
+    if not rows:
+        return None
+    r = max(rows, key=_done_share)
+    return f"{r['name']} {ROMAN[r['tier'] + 1]}", num(r["next"] - r["value"])
 
 
 def progress_blocks(p: dict) -> list[dict]:
@@ -305,17 +314,17 @@ def progress_blocks(p: dict) -> list[dict]:
     blocks = [rich.heading("🏆 Мои ачивки"), rich.p(*summary)]
 
     goals = sorted((r for r in p["rows"] if r["next"] is not None), key=_done_share, reverse=True)
-    started = [r for r in goals if _done_share(r) > 0]
+    started = [r for r in goals if 0 < _done_share(r) < 1]
     near = (started or goals)[:3]
     if near:
         inner = [rich.p(b("🎯 Совсем скоро" if started else "🎯 С чего начать"))]
         for r in near:
             inner.append(rich.p(f"{ICONS[r['id']]} ", b(r["name"]), f" → ступень {ROMAN[r['tier'] + 1]}"))
-            inner.append(rich.p(f"{bar(r['value'], r['prev'], r['next'])} {_num(r['value'])} из {_num(r['next'])}"))
+            inner.append(rich.p(f"{bar(r['value'], r['prev'], r['next'])} {num(r['value'])} из {num(r['next'])}"))
         blocks.append(rich.quote_block(inner))
 
     table = [[f"{ICONS[r['id']]} {r['name']}", f"{ROMAN[r['tier']] or '—'} из {ROMAN[r['max']]}",
-              "✅" if r["next"] is None else f"{_num(r['value'])}\u00a0/\u00a0{_num(r['next'])}"] for r in p["rows"]]
+              "✅" if r["next"] is None else f"{num(r['value'])}\u00a0/\u00a0{num(r['next'])}"] for r in p["rows"]]
     blocks.append(rich.details("Все ачивки", [rich.table(["Ачивка", "Ступень", "Дальше"], table)]))
     for kind, title in (("secret", "🤫 Секретные"), ("seasonal", "🎄 Сезонные")):
         items = [x for x in p["singles"] if x["kind"] == kind]
