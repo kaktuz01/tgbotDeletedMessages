@@ -266,7 +266,7 @@ async def main():
 
     c = await feed(**txt(60, ME, "/start"))
     kb = [b["callback_data"] for r in sent(c, "SendMessage", 10)[0]["reply_markup"]["inline_keyboard"] for b in r]
-    assert "ach" in kb and "top" in kb
+    assert "ach" in kb and "top" not in kb and "top" in str(ui._ach_kb()), "the top opens from achievements"
     await db.close()
     print("ALL OK")
 

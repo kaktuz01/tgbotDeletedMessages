@@ -170,6 +170,15 @@ async def main():
     c = await feed(callback_query={"id": "q", "from": ME, "chat_instance": "x", "data": "s",
                                    "message": {"message_id": 3, "date": 1, "chat": {"id": 10, "type": "private"}, "text": "m"}})
     assert "❌ Новое оформление" in str(sent(c, "EditMessageText")[0]["reply_markup"])
+    assert "'bk'" in str(sent(c, "EditMessageText")[0]["reply_markup"]), "backup lives in settings"
+    from bot import ui
+    ui.recap_year = lambda *a: 2026
+    rows = [[b.callback_data for b in r] for r in ui.main_kb(99).inline_keyboard]
+    assert rows == [["yr"], ["c:0", "ach"], ["sub", "ref"], ["s", "h"], ["adm"]], rows
+    assert ["adm"] not in [[b.callback_data for b in r] for r in ui.main_kb(10).inline_keyboard]
+    ui.recap_year = lambda *a: None
+    assert [b.callback_data for b in ui.main_kb(10, connected=False).inline_keyboard[0]] == ["chk"]
+    print("menu: recap first in season, no top/backup, admin only for the admin: ok")
     print("notices: the new look can be turned off in settings: ok")
     await db.close()
     print("ALL OK")

@@ -112,19 +112,17 @@ def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboar
     if not connected:
         kb.button(text="🔌 Проверить подключение", callback_data="chk", style="success")
         layout.append(1)
-    kb.button(text="💬 Чаты", callback_data="c:0")
-    kb.button(text="⚙️ Настройки", callback_data="s")
-    kb.button(text="📦 Бэкап", callback_data="bk")
-    kb.button(text="🆘 Помощь", callback_data="h")
-    kb.button(text="💎 Подписка", callback_data="sub", style="success")
-    kb.button(text="🎁 Пригласить друга", callback_data="ref")
-    kb.button(text="🏆 Ачивки", callback_data="ach")
-    kb.button(text="🏅 Топ", callback_data="top")
-    layout += [2, 2, 2, 2]
     year = recap_year()
     if year:  # December and January
         kb.button(text=f"🎉 Итоги {year}", callback_data="yr", style="primary")
         layout.append(1)
+    kb.button(text="💬 Чаты", callback_data="c:0")
+    kb.button(text="🏆 Ачивки", callback_data="ach")
+    kb.button(text="💎 Подписка", callback_data="sub", style="success")
+    kb.button(text="🎁 Пригласить друга", callback_data="ref")
+    kb.button(text="⚙️ Настройки", callback_data="s")
+    kb.button(text="🆘 Помощь", callback_data="h")
+    layout += [2, 2, 2]
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
         layout.append(1)
@@ -681,6 +679,7 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
     for field, label in SETTING_LABELS.items():
         kb.button(text=f"{'✅' if s[field] else '❌'} {label}", callback_data=f"t:{field}")
     n = len(await db.ignored_list(uid))
+    kb.button(text="📦 Скачать бэкап сейчас", callback_data="bk")
     kb.button(text=f"🚫 Игнорируемые чаты ({n})", callback_data="il")
     kb.button(text="🗑 Удалить мои данные", callback_data="dlq", style="danger")
     kb.button(text="🏠 Меню", callback_data="m")
