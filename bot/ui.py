@@ -46,6 +46,8 @@ from .logsetup import log_file, only_problems, read_tail
 from .recap import caption as recap_caption
 from .recap import compute, recap_year, render_card, year_bounds
 from .safe import safe
+from .samples import PRESSED as SAMPLE_PRESSED
+from .samples import send_samples
 from .storage import MEDIA_RETENTION_DAYS, cleanup_media, disk_report, format_report, human
 from .util import esc, fmt_date, fmt_short, fmt_ts, get_tz, plural
 
@@ -895,6 +897,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
     kb.button(text="🔄 Обновить бота", callback_data="upd")
     kb.button(text="🏅 Модерация ников", callback_data="nk")
     kb.button(text="📢 Канал", callback_data="ch")
+    kb.button(text="🧪 Примеры оформления", callback_data="ex")
     kb.button(text="📊 Источники рекламы", callback_data="src")
     kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
     kb.button(text="🧹 Очистить старые медиа сейчас", callback_data="mcl")
@@ -1229,6 +1232,26 @@ async def channel_preview_close(cb: CallbackQuery, db: DB):
     if isinstance(cb.message, Message):
         await safe(cb.message.delete)
     await db.kv_set(f"preview_msg:{cb.from_user.id}", 0)
+
+
+@router.callback_query(F.data == "ex")
+async def design_samples(cb: CallbackQuery, bot: Bot):
+    if not _admin_only(cb):
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await safe(cb.answer, "Отправляю примеры…")
+    try:
+        errors = await send_samples(bot, cb.from_user.id)
+    except ImportError:
+        errors = ["на хостинге старая версия aiogram — нужна пересборка на Bothost"]
+    if errors:
+        await safe(bot.send_message, cb.from_user.id,
+                   "⚠️ Не все примеры отправились:\n" + "\n".join(esc(e) for e in errors))
+
+
+@router.callback_query(F.data == SAMPLE_PRESSED)
+async def design_sample_button(cb: CallbackQuery):
+    await safe(cb.answer, "Это пример: кнопка внутри сообщения работает 👍", show_alert=True)
 
 
 @router.callback_query(F.data == "upd")
