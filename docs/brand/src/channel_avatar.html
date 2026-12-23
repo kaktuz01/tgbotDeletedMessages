@@ -1,0 +1,30 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:640px;height:640px;overflow:hidden}
+.bg{position:absolute;inset:0;background:linear-gradient(140deg,#312E81 0%,#1E1B4B 45%,#0F172A 100%)}
+.g1{position:absolute;width:620px;height:620px;border-radius:50%;left:-200px;top:-230px;background:radial-gradient(circle,rgba(139,92,246,.95),rgba(139,92,246,0) 68%)}
+.g2{position:absolute;width:620px;height:620px;border-radius:50%;right:-210px;bottom:-230px;background:radial-gradient(circle,rgba(14,165,233,.9),rgba(14,165,233,0) 68%)}
+svg{position:absolute;left:0;top:0}
+</style></head><body><div class="bg"></div><div class="g1"></div><div class="g2"></div>
+<svg width="640" height="640" viewBox="0 0 640 640">
+ <defs>
+  <linearGradient id="h" gradientUnits="userSpaceOnUse" x1="150" y1="180" x2="430" y2="440"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+  <filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#020617" flood-opacity=".5"/></filter>
+ </defs>
+ <g transform="rotate(-10 320 320)">
+  <g filter="url(#s)" stroke-linejoin="round" stroke-linecap="round">
+   <!-- handle -->
+   <path d="M224 392 l22 84 a14 14 0 0 0 14 10 h34 a14 14 0 0 0 13 -18 l-22 -76z" fill="#C4B5FD" stroke="#C4B5FD" stroke-width="10"/>
+   <!-- horn -->
+   <path d="M166 262 h98 L418 178 V462 L264 382 h-98 a28 28 0 0 1 -28 -28 v-64 a28 28 0 0 1 28 -28z" fill="#fff" stroke="#fff" stroke-width="22"/>
+  </g>
+  <!-- the "restore" sign of the bot on the horn -->
+  <g transform="translate(264 252) scale(5.7)" fill="none" stroke="url(#gi)" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
+   <linearGradient id="gi" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="24" y2="24"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+   <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>
+  </g>
+  <!-- sound -->
+  <g fill="none" stroke="#fff" stroke-width="24" stroke-linecap="round">
+   <path d="M474 276 a62 62 0 0 1 0 88"/><path d="M518 226 a134 134 0 0 1 0 188" opacity=".6"/>
+  </g>
+ </g>
+</svg></body></html>
