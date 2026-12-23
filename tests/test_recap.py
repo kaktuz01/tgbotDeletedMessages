@@ -125,7 +125,7 @@ async def main():
 
     # chats list from the photo message -> a new text message (a photo can't be edited into text)
     c = await feed(**cbq("yrc", text=None))
-    lst = sent(c, "SendMessage", 10)
+    lst = sent(c, "SendRichMessage", 10)
     assert lst and "yrh:77" in str(lst[0]["reply_markup"]) and "yrh:78" in str(lst[0]["reply_markup"]), c
     assert not sent(c, "EditMessageText")
 

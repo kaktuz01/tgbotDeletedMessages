@@ -170,7 +170,7 @@ async def main():
     c = await feed(**cbq("upd", USER))
     assert not sent(c, "EditMessageText") and any("Недостаточно" in str(d) for k, d in c if k == "AnswerCallbackQuery")
     c = await feed(**cbq("upd"))
-    t = sent(c, "EditMessageText")[0]["text"]
+    t = str(sent(c, "EditMessageText")[0]["rich_message"])
     from bot.version import __version__ as cur
     assert cur in t and "9999.9" in t and "abc1234" in t and "Есть обновление" in t and "updy" in str(sent(c, "EditMessageText")[0]["reply_markup"]), t
     c = await feed(**cbq("updy", USER))

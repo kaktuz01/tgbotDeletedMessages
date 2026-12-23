@@ -219,7 +219,7 @@ async def main():
     await db.conn.execute("UPDATE access SET trial_until=1, paid_until=0 WHERE user_id=10")
     await db.conn.commit()
     c = await feed(**cbq("ach"))
-    assert "💎" in sent(c, "EditMessageText")[0]["text"], "subscription screen instead"
+    assert "💎" in str(sent(c, "EditMessageText")[0]["rich_message"]), "subscription screen instead"
     await db.mark_deleted("c1", 77, list(range(61, 101)))     # would reach Detective V
     assert await A.evaluate(bot, db, 10) == [], "no unlocks without access"
     await db.set_free(10, True)

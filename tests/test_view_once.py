@@ -141,7 +141,7 @@ async def main():
     # help text mentions the feature
     c = await feed(callback_query={"id": "q", "from": ME, "chat_instance": "x", "data": "h",
                                    "message": {"message_id": 3, "date": 1, "chat": {"id": 10, "type": "private"}, "text": "m"}})
-    assert "одноразовое фото" in sent(c, "EditMessageText")[0]["text"]
+    assert "одноразовое фото" in str(sent(c, "EditMessageText")[0]["rich_message"])
     await db.close()
     print("ALL OK")
 

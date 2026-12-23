@@ -107,7 +107,7 @@ async def main():
     c = await feed(**cbq("ch", USER))
     assert any("Недостаточно" in str(d) for k, d in c if k == "AnswerCallbackQuery")
     c = await feed(**cbq("ch"))
-    t = sent(c, "EditMessageText")[0]["text"]
+    t = str(sent(c, "EditMessageText")[0]["rich_message"])
     assert "@test_channel" in t and "Пн, Ср, Пт в 19:00" in t and posts[0]["title"] in t, t
     assert f"Посмотреть посты ({len(posts)})" in str(sent(c, "EditMessageText")[0]["reply_markup"])
 

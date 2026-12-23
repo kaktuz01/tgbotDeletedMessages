@@ -2,7 +2,9 @@
 
 Text inside blocks is literal: it must NOT be HTML-escaped.
 """
+import html
 import logging
+import re
 
 from aiogram import Bot
 
@@ -79,3 +81,29 @@ async def send(bot: Bot, chat_id: int, blocks: list[dict], **kwargs) -> bool:
 
 async def edit(bot: Bot, chat_id: int, message_id: int, blocks: list[dict], **kwargs) -> bool:
     return await _call(bot, "EditMessageText", blocks, chat_id=chat_id, message_id=message_id, parse_mode=None, **kwargs)
+
+
+def inline(markup: str):
+    """RichText from our own simple HTML line with <b>, <i> and <code> (user parts must already be escaped)."""
+    out: list = []
+    stack: list[str] = []
+    names = {"b": "bold", "i": "italic", "code": "code"}
+    for token in re.split(r"(</?(?:b|i|code)>)", markup):
+        if not token:
+            continue
+        if re.fullmatch(r"<(b|i|code)>", token):
+            stack.append(names[token[1:-1]])
+        elif re.fullmatch(r"</(b|i|code)>", token):
+            if stack:
+                stack.pop()
+        else:
+            node = html.unescape(token)
+            for kind in reversed(stack):
+                node = {"type": kind, "text": node}
+            out.append(node)
+    return out[0] if len(out) == 1 else out or ""
+
+
+def lines(markup: str) -> list[dict]:
+    """One paragraph per non-empty line of our own simple HTML."""
+    return [p(inline(x)) for x in markup.split("\n") if x.strip()]

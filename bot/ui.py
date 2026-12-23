@@ -16,6 +16,7 @@ from aiogram.types import (
     ReactionTypeEmoji,
     BufferedInputFile,
     CallbackQuery,
+    CopyTextButton,
     InlineKeyboardButton as Btn,
     InlineKeyboardMarkup,
     InputMediaPhoto,
@@ -26,7 +27,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import achievements as ach
-from . import rich, updater
+from . import rich, screens, updater
 from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
@@ -118,23 +119,25 @@ def main_kb(user_id: int | None = None, connected: bool = True) -> InlineKeyboar
     return kb.as_markup()
 
 
-def support_button(kb: InlineKeyboardBuilder, text: str = "✉️ Поддержка") -> None:
+def support_button(kb: InlineKeyboardBuilder, text: str = "✉️ Поддержка", style: str | None = None) -> None:
     """In-bot support when admins are configured; otherwise a direct link as a fallback."""
     if SUPPORT_CHAT_ID or ADMINS:
-        kb.button(text=text, callback_data="sp")
+        kb.button(text=text, callback_data="sp", style=style)
     else:
-        kb.button(text=text, url=CONTACT_URL)
+        kb.button(text=text, url=CONTACT_URL, style=style)
 
 
 def help_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    if channel_link():
-        kb.button(text="📢 Наш канал: фишки Telegram", url=channel_link())
-    support_button(kb)
+    support_button(kb, style="primary")
+    layout = [1]
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
+        layout.append(1)
+    if channel_link():
+        kb.button(text="📢 Наш канал", url=channel_link())
     kb.button(text="🏠 Меню", callback_data="m")
-    kb.adjust(1)
+    kb.adjust(*layout, 2)
     return kb.as_markup()
 
 
@@ -176,6 +179,12 @@ async def show_rich(cb: CallbackQuery, db: DB, blocks: list[dict], kb: InlineKey
     if ok:
         await safe(cb.answer, alert)
     return ok
+
+
+async def present(cb: CallbackQuery, db: DB, blocks: list[dict], text: str, kb: InlineKeyboardMarkup, alert: str | None = None):
+    """Show a screen in the new look, or as an ordinary text if that is off or refused."""
+    if not await show_rich(cb, db, blocks, kb, alert):
+        await show(cb, text, kb, alert)
 
 
 async def _newcomer_text(bot: Bot, db: DB, user_id: int, kind: str, until: int) -> str:
@@ -374,7 +383,7 @@ async def recap_chats(cb: CallbackQuery, db: DB):
         f"💬 <b>Итоги {year} по чатам</b>\n{LINE}\nВыберите чат, чтобы получить его карточку 👇"
         if top else "Пока нет сохранённых чатов за этот год."
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.recap_chats_blocks(year, len(top)), text, kb.as_markup())
 
 
 @router.callback_query(F.data.startswith("yrh:"))
@@ -460,20 +469,18 @@ async def _render_top(cb: CallbackQuery, db: DB, alert: str | None = None):
     kb.adjust(1)
     text = (f"🏅 <b>Топ Сейвика</b>\n{LINE}\n" + ("\n".join(lines) if lines else "Пока никого — станьте первым!")
             + you + "\n\n<i>Очки = число открытых ачивок (каждая ступень считается). При равенстве выше тот, кто набрал раньше.</i>")
-    if board:
-        rows = []
-        for i, r in enumerate(board[:10]):
-            mine = r["user_id"] == uid
-            label = f"{r['nick']} (вы)" if mine else r["nick"]
-            rows.append([medals[i] if i < 3 else str(i + 1),
-                         rich.bold(label) if mine else label, rich.bold(str(r["pts"])) if mine else str(r["pts"])])
-        blocks = [rich.heading("🏅 Топ Сейвика"), rich.table(["Место", "Ник", "Ачивки"], rows, striped=True)]
-        blocks.append(rich.p("Вы: ", rich.bold(f"{place}-е место"), f" · {pts} {plural(pts, 'ачивка', 'ачивки', 'ачивок')}")
-                      if nick else rich.p("Вы пока не в топе. Участие анонимное: видны только ник и число ачивок."))
-        blocks.append(rich.footer("Каждая ступень считается. При равенстве выше тот, кто набрал раньше."))
-        if await show_rich(cb, db, blocks, kb.as_markup(), alert):
-            return
-    await show(cb, text, kb.as_markup(), alert)
+    rows = []
+    for i, r in enumerate(board[:10]):
+        mine = r["user_id"] == uid
+        label = f"{r['nick']} (вы)" if mine else r["nick"]
+        rows.append([medals[i] if i < 3 else str(i + 1),
+                     rich.bold(label) if mine else label, rich.bold(str(r["pts"])) if mine else str(r["pts"])])
+    blocks = [rich.heading("🏅 Топ Сейвика"), rich.table(["Место", "Ник", "Ачивки"], rows, striped=True) if rows
+              else rich.p("Пока никого, станьте первым!")]
+    blocks.append(rich.p("Вы: ", rich.bold(f"{place}-е место"), f" · {pts} {plural(pts, 'ачивка', 'ачивки', 'ачивок')}")
+                  if nick else rich.p("Вы пока не в топе. Участие анонимное: видны только ник и число ачивок."))
+    blocks.append(rich.footer("Каждая ступень считается. При равенстве выше тот, кто набрал раньше."))
+    await present(cb, db, blocks, text, kb.as_markup(), alert)
 
 
 @router.callback_query(F.data == "top")
@@ -543,7 +550,7 @@ async def nick_moderation(cb: CallbackQuery, bot: Bot, db: DB):
             alert = f"Ник «{nick}» удалён"
             log.info("top: admin %s removed nick %r of %s", cb.from_user.id, nick, uid)
             await safe(bot.send_message, uid, "🏅 Модератор удалил ваш ник из топа. Вы можете вернуться с другим ником: "
-                                              "«🏅 Топ» → «Участвовать».")
+                                              "«🏆 Ачивки» → «🏅 Топ» → «Участвовать».")
     board = await db.top_board()
     kb = InlineKeyboardBuilder()
     for r in board[:40]:
@@ -553,7 +560,7 @@ async def nick_moderation(cb: CallbackQuery, bot: Bot, db: DB):
     text = (f"🏅 <b>Ники в топе</b>: {len(board)}\n{LINE}\nАвтофильтр не пускает ссылки, @, мат и слова вроде «админ», "
             "«поддержка», «Сейвик». Если что-то проскочило — нажмите на ник, чтобы убрать его из топа "
             "(пользователь получит уведомление).")
-    await show(cb, text, kb.as_markup(), alert)
+    await present(cb, db, screens.nicks_blocks(len(board)), text, kb.as_markup(), alert)
 
 
 # ---------- referral program ----------
@@ -572,8 +579,9 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
     )
     kb = InlineKeyboardBuilder()
     kb.button(text="📤 Поделиться ссылкой", url=f"https://t.me/share/url?url={urlquote(link)}&text={urlquote(share_text)}", style="primary")
+    kb.button(text="📋 Скопировать", copy_text=CopyTextButton(text=link))
     kb.button(text="🏠 Меню", callback_data="m")
-    kb.adjust(1)
+    kb.adjust(1, 2)
     text = (
         "🎁 <b>Пригласите друга</b>\n"
         f"{LINE}\n"
@@ -582,12 +590,12 @@ async def referral_view(cb: CallbackQuery, bot: Bot, db: DB):
         f"👥 Перешли по ссылке: <b>{invited}</b> · подключили: <b>{rewarded}</b>\n"
         f"🎉 Получено бонусов: <b>{rewarded * REF_BONUS_DAYS}</b> {plural(rewarded * REF_BONUS_DAYS, 'день', 'дня', 'дней')}"
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.referral_blocks(link, invited, rewarded, rewarded * REF_BONUS_DAYS), text, kb.as_markup())
 
 
 @router.callback_query(F.data == "h")
-async def help_view(cb: CallbackQuery):
-    await show(cb, HELP_TEXT, help_kb())
+async def help_view(cb: CallbackQuery, db: DB):
+    await present(cb, db, screens.help_blocks((await cb.bot.me()).username), HELP_TEXT, help_kb())
 
 
 # ---------- chats ----------
@@ -598,7 +606,8 @@ async def chats(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     if not rows:
         kb.button(text="🏠 Меню", callback_data="m")
-        await show(cb, "Пока ничего не сохранено. Проверьте подключение бота в настройках бизнеса.", kb.as_markup())
+        text = "Пока ничего не сохранено. Проверьте подключение бота в настройках бизнеса."
+        await present(cb, db, [rich.heading("💬 Сохранённые чаты"), rich.p(text)], text, kb.as_markup())
         return
     pages = (len(rows) + PAGE - 1) // PAGE
     page = min(max(int(cb.data[2:]), 0), pages - 1)
@@ -615,7 +624,8 @@ async def chats(cb: CallbackQuery, db: DB):
         nav.append(Btn(text="▶", callback_data=f"c:{page + 1}"))
     kb.row(*nav)
     kb.row(Btn(text="🏠 Меню", callback_data="m"))
-    await show(cb, f"💬 <b>Сохранённые чаты</b>\n{LINE}\nВыберите чат 👇", kb.as_markup())
+    await present(cb, db, screens.chats_blocks(len(rows)),
+                  f"💬 <b>Сохранённые чаты</b>\n{LINE}\nВыберите чат 👇", kb.as_markup())
 
 
 async def render_chat(cb: CallbackQuery, db: DB, chat_id: int, alert: str | None = None):
@@ -624,21 +634,21 @@ async def render_chat(cb: CallbackQuery, db: DB, chat_id: int, alert: str | None
     name = await db.chat_name(uid, chat_id)
     ignored = await db.is_ignored(uid, chat_id)
     kb = InlineKeyboardBuilder()
-    kb.button(text="📄 Последние 100", callback_data=f"x:{chat_id}:100")
     kb.button(text="📚 Вся история", callback_data=f"x:{chat_id}:all", style="primary")
-    kb.button(text="🗑 Только удалённые", callback_data=f"x:{chat_id}:del")
+    kb.button(text="📄 Последние 100", callback_data=f"x:{chat_id}:100")
+    kb.button(text="🗑 Удалённые", callback_data=f"x:{chat_id}:del")
     kb.button(
-        text="🔔 Снова следить" if ignored else "🔕 Игнорировать чат",
+        text="🔔 Снова следить" if ignored else "🔕 Не следить",
         callback_data=f"ci:{chat_id}:{0 if ignored else 1}",
     )
     kb.button(text="◀ К чатам", callback_data="c:0")
-    kb.adjust(1)
+    kb.adjust(1, 2, 2)
     text = (
         f"👤 <b>{esc(name)}</b>\n{LINE}\n"
         f"💬 Сообщений: <b>{st['n']}</b>\n🗑 Удалено: <b>{st['d']}</b>\n✏️ Изменено: <b>{st['e']}</b>"
         + ("\n\n🔕 <i>Чат игнорируется: не сохраняется и без уведомлений</i>" if ignored else "")
     )
-    await show(cb, text, kb.as_markup(), alert)
+    await present(cb, db, screens.chat_blocks(name or str(chat_id), st, ignored), text, kb.as_markup(), alert)
 
 
 @router.callback_query(F.data.startswith("chat:"))
@@ -715,8 +725,8 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
     kb.button(text="🗑 Удалить мои данные", callback_data="dlq", style="danger")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
-    await show(
-        cb,
+    await present(
+        cb, db, screens.settings_blocks(),
         f"⚙️ <b>Настройки</b>\n{LINE}\nНажмите на пункт, чтобы включить или выключить.\n"
         "📦 Бэкап приходит файлом раз в сутки и содержит только ваши данные.\n"
         "✨ Если вместо уведомлений Telegram просит обновиться, обновите приложение или выключите «Новое оформление».",
@@ -726,13 +736,13 @@ async def render_settings(cb: CallbackQuery, db: DB, alert: str | None = None):
 
 
 @router.callback_query(F.data == "dlq")
-async def delete_data_ask(cb: CallbackQuery):
+async def delete_data_ask(cb: CallbackQuery, db: DB):
     kb = InlineKeyboardBuilder()
     kb.button(text="🗑 Да, удалить всё", callback_data="dly", style="danger")
     kb.button(text="◀ Отмена", callback_data="s")
     kb.adjust(1)
-    await show(
-        cb,
+    await present(
+        cb, db, screens.delete_blocks(),
         "🗑 <b>Удалить мои данные?</b>\n"
         f"{LINE}\n"
         "Будут удалены <b>без возможности восстановления</b>:\n"
@@ -801,7 +811,7 @@ async def render_ignored(cb: CallbackQuery, db: DB):
         if rows
         else "Игнорируемых чатов нет."
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.ignored_blocks(len(rows)), text, kb.as_markup())
 
 
 @router.callback_query(F.data == "il")
@@ -855,7 +865,7 @@ async def render_sub(cb: CallbackQuery, db: DB, alert: str | None = None):
         "и выгрузка закрыты до оплаты.\n\n"
         f"🆔 Ваш ID: <code>{cb.from_user.id}</code>"
     )
-    await show(cb, text, sub_kb(kind), alert)
+    await present(cb, db, screens.sub_blocks(describe(kind, until), kind, cb.from_user.id), text, sub_kb(kind), alert)
 
 
 @router.callback_query(F.data == "sub")
@@ -953,20 +963,20 @@ async def render_admin(cb: CallbackQuery, db: DB):
         disk = "💾 Место на диске: не удалось посчитать"
     kb = InlineKeyboardBuilder()
     kb.button(text="👥 Пользователи", callback_data="ul:0")
-    kb.button(text="💾 Полный бэкап базы", callback_data="fbk")
-    kb.button(text="🔄 Обновить бота", callback_data="upd")
-    kb.button(text="🏅 Модерация ников", callback_data="nk")
+    kb.button(text="↩️ Платежи", callback_data="pl")
     kb.button(text="📢 Канал", callback_data="ch")
-    kb.button(text="🧪 Примеры оформления", callback_data="ex")
     kb.button(text="📊 Источники рекламы", callback_data="src")
-    kb.button(text="↩️ Платежи и возвраты", callback_data="pl")
-    kb.button(text="🧹 Очистить старые медиа сейчас", callback_data="mcl")
-    kb.button(text="📜 Логи: 300 строк", callback_data="lg:300")
-    kb.button(text="⚠️ Логи: только ошибки", callback_data="lg:err")
+    kb.button(text="🏅 Модерация ников", callback_data="nk")
+    kb.button(text="🧪 Примеры", callback_data="ex")
+    kb.button(text="💾 Бэкап базы", callback_data="fbk")
+    kb.button(text="🧹 Очистить медиа", callback_data="mcl")
+    kb.button(text="📜 Логи", callback_data="lg:300")
+    kb.button(text="⚠️ Ошибки", callback_data="lg:err")
+    kb.button(text="🔄 Обновить бота", callback_data="upd", style="primary")
     for f in friends:
         kb.button(text=f"❌ {(f['name'] or str(f['user_id']))[:30]}", callback_data=f"fd:{f['user_id']}")
     kb.button(text="🏠 Меню", callback_data="m")
-    kb.adjust(1)
+    kb.adjust(2, 2, 2, 2, 2, 1)
     text = (
         f"👑 <b>Админ</b>\n{LINE}\n"
         f"👥 Пользователей: <b>{st['users']}</b>\n"
@@ -980,7 +990,7 @@ async def render_admin(cb: CallbackQuery, db: DB):
         + ("\nНажмите на друга, чтобы снять доступ:" if friends else "\nПока никого.")
         + "\n\nКоманды: /addfriend @ник · /delfriend @ник · /friends"
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.admin_blocks(st, (rating_n, rating_avg), disk, len(friends)), text, kb.as_markup())
 
 
 @router.callback_query(F.data == "fbk")
@@ -1005,10 +1015,12 @@ async def payments_view(cb: CallbackQuery, db: DB):
         return
     rows = await db.recent_payments(10)
     kb = InlineKeyboardBuilder()
-    lines = []
+    lines, table = [], []
     for i, p in enumerate(rows, 1):
         state = f"↩️ возвращён {fmt_short(p['refunded_at'])}" if p["refunded_at"] else "✅"
         lines.append(f"<b>{i}.</b> {_payer(p)} · {p['stars']} ⭐ · {fmt_short(p['ts'])} · {state}")
+        who = (p.get("name") or str(p["user_id"])) + (f" (@{p['username']})" if p.get("username") else "")
+        table.append([str(i), who, str(p["stars"]), fmt_short(p["ts"]) + (" ↩️ возвращён" if p["refunded_at"] else "")])
         if not p["refunded_at"]:
             kb.button(text=f"↩️ Вернуть #{i} · {p['stars']} ⭐", callback_data=f"rq:{p['id']}")
     kb.button(text="◀ Админ", callback_data="adm")
@@ -1019,7 +1031,7 @@ async def payments_view(cb: CallbackQuery, db: DB):
         + "\n\n<i>Возврат вернёт звёзды пользователю и уберёт купленные дни. "
         "Можно и командой: /refund ID_пользователя</i>"
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.payments_blocks(table), text, kb.as_markup())
 
 
 def _refund_confirm(p: dict):
@@ -1111,10 +1123,12 @@ async def sources_view(cb: CallbackQuery, bot: Bot, db: DB):
         return
     rows = await db.source_stats()
     me = await bot.me()
-    lines = []
+    lines, table = [], []
     for r in rows:
         name = "🎁 рефералы" if r["source"] == "ref" else f"<code>{esc(r['source'])}</code>"
         conv = f"{100 * r['connected'] / r['came']:.0f}%" if r["came"] else "—"
+        table.append(["🎁 рефералы" if r["source"] == "ref" else r["source"], str(r["came"]), f"{r['connected']} ({conv})",
+                      f"{r['paid']} · {r['stars']} ⭐"])
         lines.append(
             f"{name}\n    пришли: <b>{r['came']}</b> · подключили: <b>{r['connected']}</b> ({conv})"
             f" · оплатили: <b>{r['paid']}</b> · ⭐ {r['stars']}"
@@ -1128,7 +1142,7 @@ async def sources_view(cb: CallbackQuery, bot: Bot, db: DB):
         f"Ссылка будет вида <code>https://t.me/{esc(me.username)}?start=src_funpay1</code>.\n"
         "<i>Считаются только новые пользователи; «подключили» — подключили бота в Telegram для бизнеса.</i>"
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.sources_blocks(table, me.username), text, kb.as_markup())
 
 
 @router.message(Command("src"))
@@ -1172,13 +1186,19 @@ async def _channel_screen(cb: CallbackQuery, db: DB, alert: str | None = None):
     dated = [slot for slot, _ in items if slot]
     if len(items) > 5 and dated:
         lines.append(f"…и ещё {len(items) - 5}, последний выйдет {when_text(dated[-1])}")
+    more = ""
+    if len(items) > 5 and dated:
+        more = f"И ещё {len(items) - 5}, последний выйдет {when_text(dated[-1])}"
+    blocks = screens.channel_blocks(
+        CHANNEL_ID, channel_schedule_text(), counts.get("published", 0), counts.get("skipped", 0) + counts.get("expired", 0),
+        [[when_text(slot) if slot else "без даты", p["title"]] for slot, p in items[:5]], more)
     text = (
         f"📢 <b>Канал {esc(CHANNEL_ID)}</b>\n{LINE}\n"
         f"Расписание: {channel_schedule_text()}\n"
         f"Опубликовано: <b>{counts.get('published', 0)}</b> · убрано: {counts.get('skipped', 0) + counts.get('expired', 0)}\n\n"
         "🗓 <b>Ближайшие посты</b>\n" + ("\n".join(lines) if lines else "Очередь пуста — попросите Claude написать новые.")
     )
-    await show(cb, text, kb.as_markup(), alert)
+    await present(cb, db, blocks, text, kb.as_markup(), alert)
 
 
 def _admin_only(cb: CallbackQuery) -> bool:
@@ -1315,7 +1335,7 @@ async def design_sample_button(cb: CallbackQuery):
 
 
 @router.callback_query(F.data == "upd")
-async def update_view(cb: CallbackQuery):
+async def update_view(cb: CallbackQuery, db: DB):
     if cb.from_user.id not in ADMINS:
         await safe(cb.answer, "Недостаточно прав", show_alert=True)
         return
@@ -1341,7 +1361,8 @@ async def update_view(cb: CallbackQuery):
         "<i>Бот скачает код своей ветки с GitHub, проверит, что он запускается, заменит файлы и перезапустится "
         "(10–30 секунд). База, медиа и переменные не трогаются. Если код не запустится — бот останется на старой версии.</i>"
     )
-    await show(cb, text, kb.as_markup())
+    change = f"{info['sha']} – {info.get('message') or ''}" if info.get("sha") else ""
+    await present(cb, db, screens.update_blocks(BOT_VERSION, remote, state, change), text, kb.as_markup())
 
 
 @router.callback_query(F.data == "updy")
@@ -1407,9 +1428,15 @@ async def users_list(cb: CallbackQuery, db: DB):
     except ValueError:
         page = 0
     now = int(time.time())
-    lines = []
+    lines, users = [], []
     for i, r in enumerate(rows[page * USERS_PAGE:(page + 1) * USERS_PAGE], page * USERS_PAGE + 1):
         who = esc(r["name"] or "без имени") + (f" (@{esc(r['username'])})" if r["username"] else "")
+        access = _short_status(r["user_id"], r, now)
+        users.append((
+            f"{i}. {r['name'] or 'без имени'} · {access}",
+            f"ID: <code>{r['user_id']}</code>\n" + (f"Ник: @{esc(r['username'])}\n" if r["username"] else "")
+            + f"{'🔌 Бот подключён' if r['connected'] else '🔌 Бот не подключён'}\nБыл(а): {fmt_short(r['last_seen'])}",
+        ))
         lines.append(
             f"<b>{i}.</b> {who}\n"
             f"    🆔 <code>{r['user_id']}</code> · {_short_status(r['user_id'], r, now)}\n"
@@ -1429,7 +1456,7 @@ async def users_list(cb: CallbackQuery, db: DB):
         f"👥 <b>Пользователи бота</b>: {len(rows)} · подключили: {connected}\n{LINE}\n"
         + ("\n\n".join(lines) if lines else "Пока никого.")
     )
-    await show(cb, text, kb.as_markup())
+    await present(cb, db, screens.users_blocks(len(rows), connected, users), text, kb.as_markup())
 
 
 @router.callback_query(F.data.startswith("lg:"))
