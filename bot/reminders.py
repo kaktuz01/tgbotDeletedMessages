@@ -56,10 +56,10 @@ async def reminder_tick(bot: Bot, db: DB, now: int | None = None) -> int:
         elif kind == "paid" and left <= 3 * DAY:
             need = 1
         if need > stage:
+            await db.set_reminded(a["user_id"], until, need)  # first: a failure must not repeat the reminder every hour
             if await safe(bot.send_message, a["chat_id"], _text(kind, until, now), reply_markup=_kb()) is not None:
                 sent += 1
                 log.info("reminder to %s: %s ends %s (stage %s)", a["user_id"], kind, fmt_date(until), need)
-            await db.set_reminded(a["user_id"], until, need)
     return sent
 
 

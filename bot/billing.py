@@ -1,9 +1,8 @@
 import os
 import time
-from datetime import datetime
 
 from .db import DB
-from .util import plural
+from .util import fmt_date, plural
 
 DAY = 86400
 PRICE_STARS = int(os.getenv("PRICE_STARS", "30"))
@@ -44,7 +43,7 @@ async def status(db: DB, user_id: int, now: int | None = None):
 
 
 def describe(kind: str, until: int) -> str:
-    d = datetime.fromtimestamp(until).strftime("%d.%m.%Y") if until else ""
+    d = fmt_date(until) if until else ""
     return {
         "admin": "👑 Безлимитный доступ",
         "free": "🤝 Бесплатный доступ от автора",

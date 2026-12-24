@@ -49,7 +49,7 @@ from .recap import compute, recap_year, render_card, year_bounds
 from .safe import safe
 from .samples import PRESSED as SAMPLE_PRESSED
 from .samples import send_samples
-from .storage import MEDIA_RETENTION_DAYS, cleanup_media, disk_report, format_report, human
+from .storage import MEDIA_RETENTION_DAYS, cleanup_media, connection_dir, disk_report, format_report, human, remove_user_files
 from .util import esc, fmt_date, fmt_short, fmt_ts, get_tz, plural
 
 log = logging.getLogger("bot.ui")
@@ -756,22 +756,13 @@ async def delete_data_ask(cb: CallbackQuery, db: DB):
     )
 
 
-def _remove_files(paths: list[str]) -> int:
-    removed = 0
-    for p in paths:
-        try:
-            os.remove(p)
-            removed += 1
-        except OSError:
-            pass
-    return removed
-
-
 @router.callback_query(F.data == "dly")
 async def delete_data_do(cb: CallbackQuery, db: DB):
     uid = cb.from_user.id
+    media_dir = os.getenv("MEDIA_DIR", "data/media")
+    folders = [connection_dir(media_dir, c["id"]) for c in await db.connections_of_user(uid)]
     n, paths = await db.delete_user_data(uid)
-    removed = await asyncio.to_thread(_remove_files, paths)
+    removed = await asyncio.to_thread(remove_user_files, paths, folders)
     log.info("user %s deleted their data: %s messages, %s files", uid, n, removed)
     kb = InlineKeyboardBuilder()
     kb.button(text="🏠 Меню", callback_data="m")
@@ -898,9 +889,22 @@ async def paid(msg: Message, db: DB):
     import time
 
     sp = msg.successful_payment
-    until = await db.add_paid(
-        msg.from_user.id, PLAN_DAYS, sp.telegram_payment_charge_id, sp.total_amount, int(time.time())
-    )
+    uid, charge = msg.from_user.id, sp.telegram_payment_charge_id
+    for attempt in range(3):
+        try:
+            until = await db.add_paid(uid, PLAN_DAYS, charge, sp.total_amount, int(time.time()))
+            break
+        except Exception:
+            log.exception("payment %s of %s not saved (attempt %s/3)", charge, uid, attempt + 1)
+            await asyncio.sleep(attempt)
+    else:  # the money is taken but the days are not added: a person has to step in
+        for admin in ADMINS:
+            await safe(msg.bot.send_message, admin,
+                       f"🚨 <b>Оплата не записалась в базу</b>\n🆔 <code>{uid}</code> · {sp.total_amount} ⭐\n"
+                       f"Номер платежа: <code>{esc(charge)}</code>\nПроверьте логи и место на диске.")
+        await safe(msg.answer, "⚠️ Оплата прошла, но доступ пока не включился. Мы уже знаем об этом. "
+                               "Если он не появится в ближайшее время, напишите в поддержку: /paysupport")
+        return
     if until is None:  # duplicate delivery of the same payment
         return
     ach.request_check(msg.bot, db, msg.from_user.id)
@@ -1088,10 +1092,11 @@ async def refund_do(cb: CallbackQuery, bot: Bot, db: DB):
         return
     try:
         await bot.refund_star_payment(p["user_id"], p["charge_id"])
-    except Exception as e:  # e.g. CHARGE_ALREADY_REFUNDED, too old, network
+    except Exception as e:  # too old, network...
         log.warning("refund of %s failed: %s", p["charge_id"], e)
-        await safe(cb.answer, f"Telegram отклонил возврат: {e}"[:190], show_alert=True)
-        return
+        if "ALREADY_REFUNDED" not in str(e):  # already refunded: only our database has to catch up
+            await safe(cb.answer, f"Telegram отклонил возврат: {e}"[:190], show_alert=True)
+            return
     await db.mark_refunded(p["charge_id"], int(time.time()), PLAN_DAYS)
     log.info("refunded %s stars to %s (charge %s) by admin %s", p["stars"], p["user_id"], p["charge_id"], cb.from_user.id)
     await safe(

@@ -1,4 +1,8 @@
+import logging
+
 import aiosqlite
+
+log = logging.getLogger("bot.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS connections (
@@ -148,6 +152,11 @@ CREATE TABLE IF NOT EXISTS top_nicks (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_top_nick_key ON top_nicks (nick_key);
 """
 
+SCHEMA += """
+CREATE INDEX IF NOT EXISTS idx_edits_msg ON edits (connection_id, chat_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_msg_media ON messages (date) WHERE media_path IS NOT NULL;
+"""
+
 SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "rich_view", "backup_daily")
 
 
@@ -157,8 +166,14 @@ class DB:
         self.conn: aiosqlite.Connection | None = None
 
     async def open(self):
-        self.conn = await aiosqlite.connect(self.path)
+        self.conn = await aiosqlite.connect(self.path, timeout=30)
         self.conn.row_factory = aiosqlite.Row
+        # WAL: saving messages does not wait for a long read such as a backup
+        async with self.conn.execute("PRAGMA journal_mode=WAL") as c:
+            mode = (await c.fetchone())[0]
+        if mode != "wal":
+            log.warning("database journal mode is %s: saving may wait during backups", mode)
+        await self.conn.execute("PRAGMA secure_delete=ON")  # "delete my data" really erases the text from the file
         await self.conn.executescript(SCHEMA)
         # migration for databases created before media_file_id existed
         await self._ensure_column("messages", "media_file_id", "TEXT")
@@ -514,21 +529,13 @@ class DB:
 
     async def ach_metrics(self, user_id) -> dict:
         mine = "(SELECT id FROM connections WHERE user_id=:u)"
-        others = "COALESCE(from_id, 0) != :u"
         edits_join = (
             "FROM edits e JOIN messages m ON m.connection_id=e.connection_id AND m.chat_id=e.chat_id "
             f"AND m.message_id=e.message_id WHERE e.connection_id IN {mine} AND COALESCE(m.from_id, 0) != :u"
         )
-        q = f"""SELECT
-            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine}) AS saved,
-            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND from_id = :u) AS own,
-            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}) AS caught_del,
-            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}
-                AND media_kind IN ('photo','video','document','animation')) AS caught_media,
-            (SELECT COUNT(*) FROM messages WHERE connection_id IN {mine} AND deleted=1 AND {others}
-                AND media_kind IN ('voice','video_note')) AS caught_voice,
-            (SELECT COUNT(DISTINCT chat_id) FROM messages WHERE connection_id IN {mine}) AS chats,
-            (SELECT MIN(date) FROM messages WHERE connection_id IN {mine}) AS first,
+        # one pass over the user's messages: with a long history every extra pass is a noticeable pause for everyone
+        caught = "deleted=1 AND COALESCE(from_id, 0) != :u"
+        q = f"""SELECT msgs.*,
             (SELECT COUNT(*) {edits_join}) AS edits,
             EXISTS(SELECT 1 {edits_join} GROUP BY e.connection_id, e.chat_id, e.message_id HAVING COUNT(*) >= 3) AS mind,
             (SELECT COUNT(*) FROM payments WHERE user_id=:u AND refunded_at=0) AS paid,
@@ -536,6 +543,14 @@ class DB:
             EXISTS(SELECT 1 FROM support_ratings WHERE user_id=:u) AS rated,
             EXISTS(SELECT 1 FROM ignored WHERE user_id=:u) AS ignored_any,
             (SELECT COALESCE(MAX(last_backup), 0) FROM settings WHERE user_id=:u) AS last_backup
+            FROM (SELECT COUNT(*) AS saved,
+                COALESCE(SUM(from_id = :u), 0) AS own,
+                COALESCE(SUM({caught}), 0) AS caught_del,
+                COALESCE(SUM({caught} AND media_kind IN ('photo','video','document','animation')), 0) AS caught_media,
+                COALESCE(SUM({caught} AND media_kind IN ('voice','video_note')), 0) AS caught_voice,
+                COUNT(DISTINCT chat_id) AS chats,
+                MIN(date) AS first
+                FROM messages WHERE connection_id IN {mine}) AS msgs
         """
         async with self.conn.execute(q, {"u": user_id}) as c:
             return dict(await c.fetchone())
@@ -576,7 +591,9 @@ class DB:
             await self.conn.commit()
             return True
         except sqlite3.IntegrityError:
-            await self.conn.rollback()
+            # SQLite has already undone this statement. No rollback: the connection is shared, it would also
+            # throw away someone else's write that is not committed yet
+            await self.conn.commit()
             return False
 
     async def top_leave(self, user_id) -> bool:
@@ -604,10 +621,21 @@ class DB:
                 out[t] = (await c.fetchone())[0]
         return out
 
-    async def set_media_path(self, cid, chat_id, message_id, path):
-        await self.conn.execute(
+    async def set_media_path(self, cid, chat_id, message_id, path) -> bool:
+        """False if the message is gone (the user deleted their data meanwhile)."""
+        cur = await self.conn.execute(
             "UPDATE messages SET media_path=? WHERE connection_id=? AND chat_id=? AND message_id=?",
             (path, cid, chat_id, message_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def forget_media(self, cid, chat_id, message_id):
+        """The file could not be obtained: the next reply to the message tries again."""
+        await self.conn.execute(
+            "UPDATE messages SET media_file_id=NULL WHERE connection_id=? AND chat_id=? AND message_id=? "
+            "AND media_path IS NULL",
+            (cid, chat_id, message_id),
         )
         await self.conn.commit()
 
@@ -752,7 +780,7 @@ class DB:
             return None
         await self.conn.execute("INSERT OR IGNORE INTO access (user_id) VALUES (?)", (user_id,))
         await self.conn.execute(
-            "UPDATE access SET paid_until = MAX(?, paid_until) + ? WHERE user_id=?",
+            "UPDATE access SET paid_until = MAX(?, paid_until, trial_until) + ? WHERE user_id=?",
             (now, days * 86400, user_id),
         )
         await self.conn.commit()

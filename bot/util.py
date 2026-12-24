@@ -1,9 +1,24 @@
+import asyncio
 import html
 import logging
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
+
+
+class KeyedLocks:
+    """One asyncio.Lock per key; waiters are served in order, unused locks disappear by themselves."""
+
+    def __init__(self):
+        self._locks: WeakValueDictionary = WeakValueDictionary()
+
+    def __call__(self, *key) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        return lock
 
 
 def esc(s) -> str:

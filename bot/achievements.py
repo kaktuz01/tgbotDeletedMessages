@@ -17,7 +17,7 @@ from .channel import _bg
 from .db import DB
 from .recap import _fit, _font, _gradient_text, _panel
 from .safe import safe
-from .util import get_tz, plural
+from .util import KeyedLocks, get_tz, plural
 
 log = logging.getLogger("bot.achievements")
 EMOJI = Path(__file__).parent / "assets" / "emoji"
@@ -86,8 +86,16 @@ async def _record_seasonal(db: DB, user_id: int, now: int):
         await db.add_event(user_id, "ny2027", now)
 
 
+_eval_locks = KeyedLocks()
+
+
 async def evaluate(bot: Bot, db: DB, user_id: int, now: int | None = None) -> list[dict]:
     """Unlock what the user has reached, grant bonus days and notify. Returns the unlocks."""
+    async with _eval_locks(user_id):  # the hourly check and an event at the same moment must not reward twice
+        return await _evaluate(bot, db, user_id, now)
+
+
+async def _evaluate(bot: Bot, db: DB, user_id: int, now: int | None) -> list[dict]:
     now = now or int(time.time())
     active, kind, _ = await status(db, user_id, now)
     if not active or not has_access_kind(kind):
@@ -178,25 +186,28 @@ async def notify(bot: Bot, db: DB, user_id: int, unlocked: list[dict], days: int
 
 # ---------------- triggers ----------------
 
-_pending: set[int] = set()
+_pending: dict[int, float] = {}  # user -> when the planned check runs
 _bg_tasks: set[asyncio.Task] = set()
 DEBOUNCE = 3
+MESSAGE_DELAY = 60  # ordinary messages come all the time: counting once a minute is enough
 
 
-def request_check(bot: Bot, db: DB, user_id: int):
+def request_check(bot: Bot, db: DB, user_id: int, delay: float | None = None):
     """Check achievements soon (debounced): called after events that may unlock something."""
-    if user_id in _pending:
-        return
-    _pending.add(user_id)
+    delay = DEBOUNCE if delay is None else delay
+    due = time.monotonic() + delay
+    if _pending.get(user_id, float("inf")) <= due:
+        return  # a check is already planned, not later than this one
+    _pending[user_id] = due
 
     async def run():
         try:
-            await asyncio.sleep(DEBOUNCE)
-            await evaluate(bot, db, user_id)
+            await asyncio.sleep(delay)
+            if _pending.get(user_id) == due:  # otherwise an earlier check has replaced this one
+                del _pending[user_id]
+                await evaluate(bot, db, user_id)
         except Exception:
             log.exception("achievement check failed for %s", user_id)
-        finally:
-            _pending.discard(user_id)
 
     task = asyncio.create_task(run())
     _bg_tasks.add(task)
@@ -232,7 +243,10 @@ async def achievements_loop(bot: Bot, db: DB):
     while True:
         try:
             for uid in set(await db.ach_candidates()) | ADMINS:
-                await evaluate(bot, db, uid)
+                try:
+                    await evaluate(bot, db, uid)
+                except Exception:  # one user's problem must not stop the others
+                    log.exception("achievement check failed for %s", uid)
         except Exception:
             log.exception("achievements loop error")
         await asyncio.sleep(3600)

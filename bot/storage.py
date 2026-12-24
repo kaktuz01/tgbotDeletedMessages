@@ -2,12 +2,33 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
 
 log = logging.getLogger("bot.storage")
 MEDIA_RETENTION_DAYS = int(os.getenv("MEDIA_RETENTION_DAYS", "30") or 0)  # 0 = keep forever
+
+
+def connection_dir(media_dir, cid: str | None) -> Path:
+    """Per-connection folder: two users chatting with the same person must not overwrite each other's files."""
+    return Path(media_dir) / re.sub(r"[^A-Za-z0-9_-]", "_", cid or "unknown")[:64]
+
+
+def remove_user_files(paths: list[str], folders: list[Path]) -> int:
+    """Files of a user who deletes their data, including ones the database does not know about."""
+    removed = 0
+    files = [Path(p) for p in paths] + [f for d in folders if d.is_dir() for f in d.rglob("*") if f.is_file()]
+    for f in files:
+        try:
+            f.unlink()
+            removed += 1
+        except OSError:
+            pass
+    for d in folders:
+        shutil.rmtree(d, ignore_errors=True)
+    return removed
 
 
 def _dir_size(path: Path) -> int:

@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import re
 import time
 from pathlib import Path
 
@@ -30,10 +29,11 @@ from .db import DB
 from .legal import OFFER_URL
 from .logsetup import log_startup, setup_logging
 from .safe import safe
+from .storage import connection_dir
 from .ui import quick_ignore_kb, sub_kb
 from .ui import register_middlewares
 from .ui import router as ui_router
-from .util import esc, fmt_date, fmt_ts, full_name
+from .util import KeyedLocks, esc, fmt_date, fmt_ts, full_name
 
 load_dotenv()
 log = logging.getLogger("bot")
@@ -59,6 +59,9 @@ DEFAULT_EXT = {
 DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API cannot download bigger files
 _downloads = asyncio.Semaphore(3)
 _bg_tasks: set[asyncio.Task] = set()
+# Updates are handled in parallel tasks. Saving, editing and marking as deleted go strictly in order within a chat,
+# otherwise a message deleted right after it was sent (or while the bot was restarting) could stay "not deleted".
+_chat_locks = KeyedLocks()
 
 
 def extract_media(msg: Message):
@@ -80,8 +83,10 @@ async def download_media(bot: Bot, db: DB, key: tuple, file_id: str, dest: Path)
     async with _downloads:
         for attempt in range(3):
             try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 await bot.download(file_id, destination=dest, timeout=120)
-                await db.set_media_path(*key, str(dest))
+                if not await db.set_media_path(*key, str(dest)):
+                    dest.unlink(missing_ok=True)  # the user deleted their data during the download
                 return
             except TelegramBadRequest as e:  # too big / expired: retrying is pointless
                 log.warning("media download skipped: %s", e)
@@ -116,10 +121,7 @@ async def store(bot: Bot, db: DB, msg: Message):
         return
     if old and old["media_file_id"] == file_id and old["media_path"] and Path(old["media_path"]).exists():
         return  # already downloaded (e.g. text edit of a media message)
-    # per-connection folder: two users chatting with the same person must not overwrite each other's files
-    owner_dir = re.sub(r"[^A-Za-z0-9_-]", "_", cid or "unknown")[:64]
-    dest = MEDIA_DIR / owner_dir / str(chat_id) / f"{mid}{ext}"
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = connection_dir(MEDIA_DIR, cid) / str(chat_id) / f"{mid}{ext}"
     task = asyncio.create_task(download_media(bot, db, (cid, chat_id, mid), file_id, dest))
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
@@ -198,11 +200,12 @@ async def nudge(bot: Bot, db: DB, conn, hidden: int):
 
 @router.business_message()
 async def on_business_message(msg: Message, bot: Bot, db: DB):
-    conn = await get_conn(bot, db, msg.business_connection_id)
-    if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
-        return
-    await store(bot, db, msg)
-    ach.request_check(bot, db, conn["user_id"])
+    async with _chat_locks(msg.business_connection_id, msg.chat.id):
+        conn = await get_conn(bot, db, msg.business_connection_id)
+        if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
+            return
+        await store(bot, db, msg)
+    ach.request_check(bot, db, conn["user_id"], ach.MESSAGE_DELAY)
     try:
         await capture_reply_media(bot, db, msg, conn)
     except Exception:
@@ -226,8 +229,8 @@ async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
         return False
     cid, chat_id, mid = msg.business_connection_id, msg.chat.id, r.message_id
     row = await db.get_message(cid, chat_id, mid)
-    if row and row["media_file_id"] and row["media_path"] and Path(row["media_path"]).exists():
-        return False  # an ordinary media message that is already saved
+    if row and row["media_file_id"]:
+        return False  # an ordinary media message, or a view-once one that is already saved
     await db.save_message(
         connection_id=cid, chat_id=chat_id, message_id=mid,
         chat_name=msg.chat.full_name or msg.chat.title or str(chat_id),
@@ -239,8 +242,7 @@ async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
     )
     path = None
     if not (size and size > DOWNLOAD_LIMIT):
-        owner_dir = re.sub(r"[^A-Za-z0-9_-]", "_", cid or "unknown")[:64]
-        dest = MEDIA_DIR / owner_dir / str(chat_id) / f"{mid}{ext}"
+        dest = connection_dir(MEDIA_DIR, cid) / str(chat_id) / f"{mid}{ext}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             await bot.download(file_id, destination=dest, timeout=60)
@@ -265,32 +267,37 @@ async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
     else:
         sent = await safe(sender, conn["user_chat_id"], src, caption=header)
         if sent is None and path is None:
+            await db.forget_media(cid, chat_id, mid)
             await safe(bot.send_message, conn["user_chat_id"], header + "\n⚠️ Telegram не отдал файл.")
     return True
 
 
 @router.edited_business_message()
 async def on_edited(msg: Message, bot: Bot, db: DB):
-    cid = msg.business_connection_id
-    conn = await get_conn(bot, db, cid)
-    if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
-        return
-    old = await db.get_message(cid, msg.chat.id, msg.message_id)
-    new_text = msg.text or msg.caption
-    if old is not None and old["text"] != new_text:
-        await db.mark_edited(cid, msg.chat.id, msg.message_id, old["text"], int(msg.date.timestamp()))
-        s = await db.get_settings(conn["user_id"])
-        own = old["from_id"] == conn["user_id"]
-        if s["notify_edited"] and (not own or s["notify_own"]):
-            if not (await status(db, conn["user_id"]))[0]:
-                await nudge(bot, db, conn, 1)
-            else:
-                now, chat = int(time.time()), conn["user_chat_id"]
-                if not (s["rich_view"] and await rich.send(bot, chat, notices.edited_blocks(old, new_text, own, now))):
-                    await safe(bot.send_message, chat, notices.edited_html(old, new_text, own, now),
-                               reply_markup=notices.keyboard(old, own))
-    await store(bot, db, msg)
+    cid, new_text = msg.business_connection_id, msg.text or msg.caption
+    async with _chat_locks(cid, msg.chat.id):
+        conn = await get_conn(bot, db, cid)
+        if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
+            return
+        old = await db.get_message(cid, msg.chat.id, msg.message_id)
+        changed = old is not None and old["text"] != new_text
+        if changed:
+            await db.mark_edited(cid, msg.chat.id, msg.message_id, old["text"], int(msg.date.timestamp()))
+        await store(bot, db, msg)
     ach.request_check(bot, db, conn["user_id"])
+    if not changed:
+        return
+    s = await db.get_settings(conn["user_id"])
+    own = old["from_id"] == conn["user_id"]
+    if not s["notify_edited"] or (own and not s["notify_own"]):
+        return
+    if not (await status(db, conn["user_id"]))[0]:
+        await nudge(bot, db, conn, 1)
+        return
+    now, chat = int(time.time()), conn["user_chat_id"]
+    if not (s["rich_view"] and await rich.send(bot, chat, notices.edited_blocks(old, new_text, own, now))):
+        await safe(bot.send_message, chat, notices.edited_html(old, new_text, own, now),
+                   reply_markup=notices.keyboard(old, own))
 
 
 def _media_source(row):
@@ -352,16 +359,17 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
     cid = event.business_connection_id
     # Telegram does not say WHO deleted the messages, so log everything we know
     log.info("deleted_business_messages chat=%s ids=%s", event.chat.id, list(event.message_ids))
-    conn = await get_conn(bot, db, cid)
-    if conn is None:
-        log.info("  skipped: unknown or disabled business connection")
-        return
-    if await db.is_ignored(conn["user_id"], event.chat.id):
-        log.info("  skipped: chat is ignored")
-        return
-    await db.mark_deleted(cid, event.chat.id, event.message_ids)
+    async with _chat_locks(cid, event.chat.id):
+        conn = await get_conn(bot, db, cid)
+        if conn is None:
+            log.info("  skipped: unknown or disabled business connection")
+            return
+        if await db.is_ignored(conn["user_id"], event.chat.id):
+            log.info("  skipped: chat is ignored")
+            return
+        await db.mark_deleted(cid, event.chat.id, event.message_ids)
+        deleted_rows = [await db.get_message(cid, event.chat.id, mid) for mid in event.message_ids]
     now_ts = int(time.time())
-    deleted_rows = [await db.get_message(cid, event.chat.id, mid) for mid in event.message_ids]
     await ach.on_deletion(db, conn["user_id"], deleted_rows, now_ts)
     ach.request_check(bot, db, conn["user_id"])
     s = await db.get_settings(conn["user_id"])
@@ -371,20 +379,16 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
     active = (await status(db, conn["user_id"]))[0]
     missing = hidden = 0
     found, to_show = [], []
-    for mid in event.message_ids:
-        try:
-            row = await db.get_message(cid, event.chat.id, mid)
-            if row is None:
-                missing += 1
-                continue
-            found.append((mid, row["from_id"] == conn["user_id"]))
-            if row["from_id"] != conn["user_id"] or s["notify_own"]:
-                if active:
-                    to_show.append(row)
-                else:
-                    hidden += 1
-        except Exception:
-            log.exception("failed to read deleted message %s", mid)
+    for mid, row in zip(event.message_ids, deleted_rows):
+        if row is None:
+            missing += 1
+            continue
+        found.append((mid, row["from_id"] == conn["user_id"]))
+        if row["from_id"] != conn["user_id"] or s["notify_own"]:
+            if active:
+                to_show.append(row)
+            else:
+                hidden += 1
     if to_show:
         await notify_deleted_many(bot, conn["user_chat_id"], to_show, conn["user_id"], bool(s["rich_view"]), now_ts)
     log.info(
