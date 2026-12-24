@@ -21,7 +21,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from . import achievements as ach
-from . import notices, rich, updater
+from . import autopay, notices, rich, updater
 from .backup import backup_loop
 from .channel import channel_loop
 from .reminders import reminder_loop
@@ -181,6 +181,12 @@ async def on_connection(conn: BusinessConnection, bot: Bot, db: DB):
         )
     else:
         text = "⛔ Бот отключён от вашего аккаунта."
+        sub = await db.auto_sub(conn.user.id, int(time.time()))
+        if sub:  # paying for a bot that is not connected makes no sense
+            await safe(bot.send_message, conn.user_chat_id,
+                       f"{text}\n\n🔁 Автопродление ещё включено: {autopay.next_charge(sub)}. Если бот больше не нужен, выключите его.",
+                       reply_markup=sub_kb("paid", True))
+            return
     await safe(bot.send_message, conn.user_chat_id, text)
 
 
@@ -228,11 +234,36 @@ async def on_business_message(msg: Message, bot: Bot, db: DB):
         if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
             return
         await store(bot, db, msg)
+        renamed = await note_name(db, conn["user_id"], msg.chat)
     ach.request_check(bot, db, conn["user_id"], ach.MESSAGE_DELAY)
+    if renamed:
+        await tell_renamed(bot, db, conn, msg.chat, renamed)
     try:
         await capture_reply_media(bot, db, msg, conn)
     except Exception:
         log.exception("failed to save media from a reply")
+
+
+RENAMES_A_DAY = 3  # a clock in the name changes every minute: only the first few are reported
+
+
+async def note_name(db: DB, owner: int, chat) -> dict | None:
+    """The previous name of the person, if it has changed since the last message."""
+    name = (chat.full_name or "").strip()
+    if chat.type != "private" or chat.id == owner or not name:
+        return None
+    return await db.person_seen(owner, chat.id, name, chat.username, int(time.time()))
+
+
+async def tell_renamed(bot: Bot, db: DB, conn, chat, old: dict):
+    owner = conn["user_id"]
+    s = await db.get_settings(owner)
+    if old["today"] > RENAMES_A_DAY or not s["notify_rename"] or not (await status(db, owner))[0]:
+        return  # the history of names is kept anyway
+    name, now, to = chat.full_name.strip(), int(time.time()), conn["user_chat_id"]
+    if not (s["rich_view"] and await rich.send(bot, to, notices.renamed_blocks(chat.id, old, name, chat.username, now))):
+        await safe(bot.send_message, to, notices.renamed_html(old, name, chat.username, now),
+                   reply_markup=notices.renamed_keyboard(chat.id, name, chat.username))
 
 
 async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:

@@ -106,6 +106,41 @@ def deleted_parts(row, own: bool, now: int, limit: int = 3000) -> list[str]:
     return [deleted_html(row, own, now, limit)] + _rest(cut(row["text"], limit)[1])
 
 
+# ---------------- a new name ----------------
+
+def _rename_row(chat_id: int, name: str, username: str | None) -> dict:
+    return {"chat_id": chat_id, "from_name": f"{name} (@{username})" if username else name}
+
+
+def _rename_title(old: dict, name: str, username: str | None) -> str:
+    if old["name"] != name:
+        return f"🪪 {_short(old['name'])} теперь {_short(name)}"
+    what = "сменился ник" if old["username"] and username else ("появился ник" if username else "ника больше нет")
+    return f"🪪 {_short(name)}: {what}"
+
+
+def _rename_changes(old: dict, name: str, username: str | None) -> list[list[str]]:
+    rows = [["Имя", old["name"], name]] if old["name"] != name else []
+    if old["username"] != username:
+        rows.append(["Ник", *(f"@{x}" if x else "нет" for x in (old["username"], username))])
+    return rows
+
+
+def renamed_blocks(chat_id: int, old: dict, name: str, username: str | None, now: int) -> list[dict]:
+    return [rich.heading(_rename_title(old, name, username)),
+            rich.table(["Что", "Было", "Стало"], _rename_changes(old, name, username)),
+            rich.footer(f"Заметил {when(now, now)}"), _buttons(_rename_row(chat_id, name, username), False)]
+
+
+def renamed_html(old: dict, name: str, username: str | None, now: int) -> str:
+    lines = [f"{what}: {esc(was)} → <b>{esc(new)}</b>" for what, was, new in _rename_changes(old, name, username)]
+    return f"<b>{esc(_rename_title(old, name, username))}</b>\n" + "\n".join(lines) + f"\n<i>Заметил {when(now, now)}</i>"
+
+
+def renamed_keyboard(chat_id: int, name: str, username: str | None) -> InlineKeyboardMarkup:
+    return keyboard(_rename_row(chat_id, name, username), False)
+
+
 # ---------------- many deleted at once ----------------
 
 def bulk_blocks(rows: list, owner_id: int, now: int) -> list[list[dict]]:

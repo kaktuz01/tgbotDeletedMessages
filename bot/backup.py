@@ -50,6 +50,8 @@ PERSONAL_TABLES = {
     "payments": "user_id = :u",
     "user_achievements": "user_id = :u",
     "top_nicks": "user_id = :u",
+    "people": "user_id = :u",
+    "renames": "user_id = :u",
 }
 
 

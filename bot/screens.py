@@ -35,6 +35,9 @@ def help_blocks(username: str) -> list[dict]:
         ("💎 Сколько стоит и что без оплаты",
          f"Первые {TRIAL_DAYS} дня бесплатно, потом {PRICE_STARS} ⭐ за {PLAN_DAYS} дней.\n"
          "Без оплаты бот продолжает сохранять переписку, но не присылает уведомления и не выгружает историю."),
+        ("🔁 Списываются ли звёзды сами",
+         "Нет, пока вы сами не включите автопродление в «💎 Подписка». Выключить его можно там же, "
+         "а бот предупредит за 3 дня до списания."),
         ("↩️ Звёзды списались, а доступа нет",
          "Напишите в поддержку кнопкой ниже и укажите время платежа. Там же можно попросить возврат."),
     ]
@@ -43,7 +46,7 @@ def help_blocks(username: str) -> list[dict]:
             rich.footer("Не нашли ответ? Напишите в поддержку")]
 
 
-def sub_blocks(access: str, kind: str, user_id: int) -> list[dict]:
+def sub_blocks(access: str, kind: str, user_id: int, auto: str | None = None) -> list[dict]:
     yes, no = "✅", "—"
     out = [
         rich.heading("💎 Подписка"), rich.p(rich.inline(access)),
@@ -59,8 +62,21 @@ def sub_blocks(access: str, kind: str, user_id: int) -> list[dict]:
         out.append(rich.p("Удалённое за это время не пропадёт: после оплаты его можно выгрузить в «💬 Чаты»."))
     if kind not in ("admin", "free"):
         out.append(rich.p(b(f"{PLAN_DAYS} дней – {PRICE_STARS} ⭐"), ", дни добавляются к текущему сроку"))
+    if auto:
+        out.append(rich.p(b("🔁 Автопродление включено: "), auto))
+    elif kind not in ("admin", "free"):
+        out.append(rich.p("🔁 Автопродление выключено, само ничего не спишется"))
     out.append(rich.footer(["Ваш ID: ", {"type": "code", "text": str(user_id)}]))
     return out
+
+
+def autopay_blocks() -> list[dict]:
+    return [rich.heading("🔁 Автопродление"),
+            rich.p("Telegram сам спишет ", b(f"{PRICE_STARS} ⭐"), f" каждые {PLAN_DAYS} дней, и подписка не прервётся."),
+            rich.table(["Когда", "Сколько"], [["Сейчас", f"{PRICE_STARS} ⭐, сразу +{PLAN_DAYS} дней"],
+                                              [f"Дальше каждые {PLAN_DAYS} дней", f"{PRICE_STARS} ⭐"]]),
+            rich.p("За 3 дня до списания бот напомнит. Выключить можно в любой момент в «💎 Подписка», оплаченные дни останутся."),
+            rich.footer("Дни, которые у вас уже есть, не сгорят")]
 
 
 def chats_blocks(total: int) -> list[dict]:
@@ -69,9 +85,11 @@ def chats_blocks(total: int) -> list[dict]:
             rich.footer("Число на кнопке – сколько сообщений сохранено, 🗑 – сколько из них удалили")]
 
 
-def chat_blocks(name: str, st, ignored: bool) -> list[dict]:
+def chat_blocks(name: str, st, ignored: bool, past: list[str] = ()) -> list[dict]:
     out = [rich.heading(f"👤 {name}"),
            rich.table(["Сообщений", "Удалено", "Изменено"], [[b(num(st["n"])), b(num(st["d"])), b(num(st["e"]))]])]
+    if past:
+        out.append(rich.details("🪪 Прошлые имена", [rich.p(x) for x in past]))
     if ignored:
         out.append(rich.p(rich.italic("🔕 Бот не следит за чатом: не сохраняет его и не присылает уведомления")))
     return out
@@ -91,6 +109,7 @@ def settings_blocks() -> list[dict]:
             rich.details("Что значат пункты", rich.lines(
                 "<b>Уведомлять об удалённых / изменённых</b> – присылать, когда собеседник что-то удалил или исправил\n"
                 "<b>Также про мои сообщения</b> – и когда удалены или изменены ваши\n"
+                "<b>О смене имени и ника</b> – присылать, когда собеседник переименовался\n"
                 "<b>Удаления, которых нет в базе</b> – сообщать, что удалили то, чего бот не видел\n"
                 "<b>Новое оформление</b> – таблицы и раскрывающиеся списки. Если Telegram вместо уведомлений просит "
                 "обновиться, обновите приложение или выключите этот пункт\n"

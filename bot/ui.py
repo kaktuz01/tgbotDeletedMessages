@@ -18,6 +18,7 @@ from aiogram.types import (
     CopyTextButton,
     InlineKeyboardButton as Btn,
     InlineKeyboardMarkup,
+    BotSubscriptionUpdated,
     InputMediaPhoto,
     LabeledPrice,
     Message,
@@ -26,7 +27,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import achievements as ach
-from . import rich, screens, updater
+from . import autopay, rich, screens, updater
 from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
@@ -77,6 +78,7 @@ HELP_TEXT = (
     + 
     "• 🔕 игнорируемый чат не сохраняется и без уведомлений\n\n"
     f"<b>Оплата</b>\nПервые {TRIAL_DAYS} дня бесплатно, дальше подписка в ⭐ Telegram Stars. "
+    "Автопродление выключено, пока вы сами его не включите. "
     "После окончания срока бот продолжает сохранять переписку, но уведомления и выгрузка "
     "закрыты до оплаты. Проблемы с оплатой — /paysupport\n\n"
     "Вопросы и предложения — напишите в поддержку 👇"
@@ -84,6 +86,7 @@ HELP_TEXT = (
 SETTING_LABELS = {
     "notify_deleted": "Уведомлять об удалённых",
     "notify_edited": "Уведомлять об изменённых",
+    "notify_rename": "Сообщать о смене имени и ника",
     "notify_own": "Также про мои сообщения",
     "notify_unknown": "Удаления, которых нет в базе",
     "rich_view": "Новое оформление",
@@ -641,12 +644,15 @@ async def render_chat(cb: CallbackQuery, db: DB, chat_id: int, alert: str | None
     )
     kb.button(text="◀ К чатам", callback_data="c:0")
     kb.adjust(1, 2, 2)
+    past = [f"{r['old_name']}{', @' + r['old_username'] if r['old_username'] else ''} – до {fmt_date(r['ts'])}"
+            for r in await db.renames(uid, chat_id)]
     text = (
         f"👤 <b>{esc(name)}</b>\n{LINE}\n"
         f"💬 Сообщений: <b>{st['n']}</b>\n🗑 Удалено: <b>{st['d']}</b>\n✏️ Изменено: <b>{st['e']}</b>"
+        + ("\n\n🪪 <b>Прошлые имена</b>\n" + "\n".join(esc(x) for x in past) if past else "")
         + ("\n\n🔕 <i>Чат игнорируется: не сохраняется и без уведомлений</i>" if ignored else "")
     )
-    await present(cb, db, screens.chat_blocks(name or str(chat_id), st, ignored), text, kb.as_markup(), alert)
+    await present(cb, db, screens.chat_blocks(name or str(chat_id), st, ignored, past), text, kb.as_markup(), alert)
 
 
 @router.callback_query(F.data.startswith("chat:"))
@@ -829,14 +835,18 @@ async def backup_now(cb: CallbackQuery, bot: Bot, db: DB):
 
 # ---------- subscription (Telegram Stars) ----------
 
-def sub_kb(kind: str = "none") -> InlineKeyboardMarkup:
+def sub_kb(kind: str = "none", auto: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    if kind not in ("admin", "free"):
+    if auto:
+        kb.button(text="⏹ Выключить автопродление", callback_data="arx")
+    elif kind not in ("admin", "free"):
         kb.button(
             text=f"⭐ {'Продлить' if kind == 'paid' else 'Оплатить'} на {PLAN_DAYS} дн. · {PRICE_STARS} ⭐",
             callback_data="pay",
             style="success",
         )
+        if autopay.AVAILABLE:
+            kb.button(text="🔁 Включить автопродление", callback_data="ar")
     if OFFER_URL:  # the offer is shown only when it is configured
         kb.button(text="📄 Оферта и условия", callback_data="of")
     kb.button(text="🏠 Меню", callback_data="m")
@@ -846,15 +856,18 @@ def sub_kb(kind: str = "none") -> InlineKeyboardMarkup:
 
 async def render_sub(cb: CallbackQuery, db: DB, alert: str | None = None):
     active, kind, until = await status(db, cb.from_user.id)
+    sub = await db.auto_sub(cb.from_user.id, int(time.time()))
+    auto = autopay.next_charge(sub) if sub else None
     text = (
         f"💎 <b>Подписка</b>\n{LINE}\n{describe(kind, until)}\n\n"
         f"Доступ на {PLAN_DAYS} дн.: <b>{PRICE_STARS} ⭐</b>\n"
-        "Оплата прямо в Telegram, дни добавляются к текущему сроку.\n\n"
+        "Оплата прямо в Telegram, дни добавляются к текущему сроку.\n"
+        + (f"🔁 Автопродление включено: <b>{auto}</b>\n\n" if auto else "🔁 Автопродление выключено, само ничего не спишется.\n\n") +
         "Без подписки бот продолжает сохранять переписку, но уведомления "
         "и выгрузка закрыты до оплаты.\n\n"
         f"🆔 Ваш ID: <code>{cb.from_user.id}</code>"
     )
-    await present(cb, db, screens.sub_blocks(describe(kind, until), kind, cb.from_user.id), text, sub_kb(kind), alert)
+    await present(cb, db, screens.sub_blocks(describe(kind, until), kind, cb.from_user.id, auto), text, sub_kb(kind, bool(sub)), alert)
 
 
 @router.callback_query(F.data == "sub")
@@ -876,21 +889,80 @@ async def pay(cb: CallbackQuery, bot: Bot):
     await safe(cb.answer)
 
 
+@router.callback_query(F.data == "ar")
+async def autopay_view(cb: CallbackQuery, bot: Bot, db: DB):
+    """Auto-renewal is turned on only here, by paying a special invoice."""
+    if not autopay.AVAILABLE or await db.auto_sub(cb.from_user.id, int(time.time())):
+        await render_sub(cb, db)
+        return
+    link = await autopay.invoice_link(bot, cb.from_user.id)
+    if not link:
+        await safe(cb.answer, "Telegram сейчас не отвечает, попробуйте через минуту.", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🔁 Включить за {PRICE_STARS} ⭐", url=link, style="success")
+    kb.button(text="◀ Назад", callback_data="sub")
+    kb.adjust(1)
+    text = (
+        f"🔁 <b>Автопродление</b>\n{LINE}\n"
+        f"Сейчас спишется <b>{PRICE_STARS} ⭐</b> и сразу добавится {PLAN_DAYS} дней. "
+        f"Дальше Telegram сам будет списывать {PRICE_STARS} ⭐ каждые {PLAN_DAYS} дней.\n\n"
+        "За 3 дня до списания бот напомнит. Выключить можно в любой момент в «💎 Подписка», оплаченные дни останутся."
+    )
+    await present(cb, db, screens.autopay_blocks(), text, kb.as_markup())
+
+
+@router.callback_query(F.data == "arx")
+async def autopay_off(cb: CallbackQuery, bot: Bot, db: DB):
+    done = await autopay.stop_active(bot, db, cb.from_user.id)
+    if done is False:
+        await safe(cb.answer, "Не получилось выключить. Попробуйте ещё раз или выключите в Telegram: "
+                              "Настройки → Мои звёзды.", show_alert=True)
+        return
+    await render_sub(cb, db, "Автопродление выключено, звёзды больше не спишутся" if done else "Автопродление уже выключено")
+
+
+@router.subscription()
+async def autopay_changed(event: BotSubscriptionUpdated, bot: Bot, db: DB):
+    """The user changed the subscription in Telegram itself, or Telegram could not charge the stars."""
+    sub = await db.sub_by_payload(event.invoice_payload)
+    if not sub or event.state not in ("active", "canceled", "failed") or not await db.sub_state(sub["payload"], event.state):
+        return
+    uid = sub["user_id"]
+    log.info("auto-renewal of %s: %s", uid, event.state)
+    _, kind, until = await status(db, uid)
+    if event.state == "active":
+        text = f"🔁 <b>Автопродление снова включено</b>\n{autopay.next_charge(sub)}"
+    elif event.state == "canceled":
+        text = f"⏹ <b>Автопродление выключено</b>\nЗвёзды больше не спишутся.\n{describe(kind, until)}"
+    else:
+        text = (f"⚠️ <b>Автопродление не сработало</b>\nTelegram не смог списать {sub['stars']} ⭐, скорее всего, "
+                f"не хватило звёзд.\n{describe(kind, until)}\n\nПродлить можно вручную 👇")
+    await safe(bot.send_message, uid, text, reply_markup=sub_kb(kind, event.state == "active"))
+
+
 @router.pre_checkout_query()
-async def pre_checkout(q: PreCheckoutQuery):
-    ok = q.invoice_payload.startswith("sub:") and q.currency == "XTR"
-    await safe(q.answer, ok=ok, error_message=None if ok else "Неизвестный товар")
+async def pre_checkout(q: PreCheckoutQuery, db: DB):
+    problem = None if q.currency == "XTR" else "Неизвестный товар"
+    if not problem and q.invoice_payload.startswith(autopay.PREFIX):
+        problem = await autopay.refusal(db, q.from_user.id, q.invoice_payload, int(time.time()))
+    elif not q.invoice_payload.startswith("sub:"):
+        problem = "Неизвестный товар"
+    await safe(q.answer, ok=not problem, error_message=problem)
 
 
 @router.message(F.successful_payment)
 async def paid(msg: Message, db: DB):
-    import time
-
     sp = msg.successful_payment
-    uid, charge = msg.from_user.id, sp.telegram_payment_charge_id
+    owner = autopay.owner_of(sp.invoice_payload)
+    uid, charge = owner or msg.from_user.id, sp.telegram_payment_charge_id
+    sub = None
+    if owner:
+        next_at = sp.subscription_expiration_date or int(time.time()) + autopay.PERIOD
+        sub = (sp.invoice_payload, next_at, bool(sp.is_first_recurring))
     for attempt in range(3):
         try:
-            until = await db.add_paid(uid, PLAN_DAYS, charge, sp.total_amount, int(time.time()))
+            until = await db.add_paid(uid, PLAN_DAYS, charge, sp.total_amount, int(time.time()), sub)
             break
         except Exception:
             log.exception("payment %s of %s not saved (attempt %s/3)", charge, uid, attempt + 1)
@@ -905,7 +977,13 @@ async def paid(msg: Message, db: DB):
         return
     if until is None:  # duplicate delivery of the same payment
         return
-    ach.request_check(msg.bot, db, msg.from_user.id)
+    ach.request_check(msg.bot, db, uid)
+    if sub:
+        await autopay.stop_others(msg.bot, db, uid, sub[0], int(time.time()))
+        head = "✅ <b>Оплата получена, автопродление включено!</b>" if sub[2] else f"🔁 <b>Подписка продлена, списано {sp.total_amount} ⭐</b>"
+        await safe(msg.answer, f"{head}\n{describe('paid', until)}\nСледующее списание: {fmt_date(sub[1])}. "
+                               "Выключить можно в «💎 Подписка».", reply_markup=main_kb(uid))
+        return
     await safe(
         msg.answer,
         f"✅ <b>Оплата получена, спасибо!</b>\n{describe('paid', until)}",
@@ -918,6 +996,13 @@ async def refunded(msg: Message, db: DB):
     rp = msg.refunded_payment
     if await db.mark_refunded(rp.telegram_payment_charge_id, int(time.time()), PLAN_DAYS):
         log.info("payment %s refunded outside the bot, access reduced", rp.telegram_payment_charge_id)
+        await _stop_refunded(msg.bot, db, rp.telegram_payment_charge_id)
+
+
+async def _stop_refunded(bot: Bot, db: DB, charge_id: str) -> bool:
+    """A refunded subscription must not charge the user again. False: it could not be stopped."""
+    sub = await db.sub_by_charge(charge_id)
+    return not sub or sub["state"] != "active" or await autopay.stop(bot, db, sub)
 
 
 @router.callback_query(F.data == "of")
@@ -1089,7 +1174,7 @@ async def refund_do(cb: CallbackQuery, bot: Bot, db: DB):
         await safe(cb.answer, "Платёж не найден или уже возвращён", show_alert=True)
         return
     try:
-        await bot.refund_star_payment(p["user_id"], p["charge_id"])
+        await bot.refund_star_payment(p["user_id"], p["charge_id"].split("#")[0])
     except Exception as e:  # too old, network...
         log.warning("refund of %s failed: %s", p["charge_id"], e)
         if "ALREADY_REFUNDED" not in str(e):  # already refunded: only our database has to catch up
@@ -1102,7 +1187,11 @@ async def refund_do(cb: CallbackQuery, bot: Bot, db: DB):
         f"↩️ <b>Возврат выполнен:</b> {p['stars']} ⭐ вернулись на ваш баланс. "
         f"Срок доступа уменьшен на {PLAN_DAYS} дней.",
     )
-    await safe(cb.answer, "Возврат выполнен")
+    if not await _stop_refunded(bot, db, p["charge_id"]):
+        await safe(cb.answer, "Звёзды возвращены, но автопродление выключить не удалось. Попросите пользователя выключить его "
+                              "в Telegram: Настройки → Мои звёзды.", show_alert=True)
+    else:
+        await safe(cb.answer, "Возврат выполнен")
     await payments_view(cb, db)
 
 
@@ -1528,7 +1617,11 @@ async def add_friend(msg: Message, command: CommandObject, bot: Bot, db: DB):
         if uid:
             await db.set_free(uid, True)
             lines.append(f"✅ @{esc(u)}: бесплатный доступ включён")
-            await safe(bot.send_message, uid, "🤝 <b>Автор выдал вам бесплатный доступ!</b>",
+            stopped = await autopay.stop_active(bot, db, uid)
+            if stopped is False:
+                lines.append(f"⚠️ @{esc(u)}: автопродление выключить не удалось, пусть выключит его сам в «💎 Подписка»")
+            await safe(bot.send_message, uid, "🤝 <b>Автор выдал вам бесплатный доступ!</b>"
+                       + ("\nАвтопродление выключено, звёзды больше не спишутся." if stopped else ""),
                        reply_markup=main_kb(uid))
         else:
             await db.add_pending(u)

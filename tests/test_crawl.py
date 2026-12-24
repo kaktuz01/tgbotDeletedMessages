@@ -112,6 +112,8 @@ class FakeSession(BaseSession):
             raise TelegramBadRequest(method=method, message="Bad Request: rich messages are off")
         if name == "GetFile":
             return File(file_id=d["file_id"], file_unique_id="u", file_size=10, file_path="photos/x.jpg")
+        if name == "CreateInvoiceLink":
+            return "https://t.me/$invoice"
         if name == "GetMe":
             return User(id=1, is_bot=True, first_name="Bot", username="TestBot")
         if name.startswith("Send") or name.startswith("Edit") or name == "CopyMessage":
@@ -304,6 +306,8 @@ async def main():
     session.refuse_rich = False
     await db.conn.execute("UPDATE access SET trial_until=1, paid_until=0 WHERE user_id=10")
     await db.conn.commit()
+    await db.add_paid(10, 30, "auto1", 30, now, ("auto:10:1", now + 30 * 86400, True))
+    everything |= await crawl(10, "auto-renewal")
     print(f"crawl: expired: {len(await crawl(10, 'expired'))} buttons")
     await press("dlq", 10)
     await press("dly", 10)
@@ -319,7 +323,7 @@ async def main():
         all_problems.extend(p for p in problems(f"bad button {data}") if "ValueError" not in p)
 
     await db.close()
-    must = {"adm", "ul:0", "pl", "src", "nk", "upd", "ch", "chp", "ex", "ach", "achc", "top", "topj", "yr", "yrc", "sub", "pay", "ref", "s", "il", "bk", "h", "sp", "of"}
+    must = {"adm", "ul:0", "pl", "src", "nk", "upd", "ch", "chp", "ex", "ach", "achc", "top", "topj", "yr", "yrc", "sub", "pay", "ar", "arx", "ref", "s", "il", "bk", "h", "sp", "of"}
     if must - everything:
         all_problems.append(f"no button leads to: {must - everything}")
     for x in all_problems:

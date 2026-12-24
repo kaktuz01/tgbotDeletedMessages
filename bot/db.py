@@ -153,11 +153,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_top_nick_key ON top_nicks (nick_key);
 """
 
 SCHEMA += """
+CREATE TABLE IF NOT EXISTS star_subs (
+    payload TEXT PRIMARY KEY,          -- identifies the subscription in Telegram's updates
+    user_id INTEGER NOT NULL,
+    stars INTEGER NOT NULL,
+    first_charge TEXT NOT NULL,
+    last_charge TEXT NOT NULL,
+    expires INTEGER NOT NULL,          -- when Telegram charges next
+    state TEXT NOT NULL,               -- active | canceled | failed
+    reminded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_star_subs_user ON star_subs (user_id);
+CREATE TABLE IF NOT EXISTS people (
+    user_id INTEGER NOT NULL,          -- the owner of the chat
+    chat_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    username TEXT,
+    PRIMARY KEY (user_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS renames (
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    old_name TEXT NOT NULL,
+    old_username TEXT,
+    ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_renames_chat ON renames (user_id, chat_id, ts);
+"""
+SCHEMA += """
 CREATE INDEX IF NOT EXISTS idx_edits_msg ON edits (connection_id, chat_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_media ON messages (date) WHERE media_path IS NOT NULL;
 """
 
-SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_own", "notify_unknown", "rich_view", "backup_daily")
+SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_rename", "notify_own", "notify_unknown", "rich_view", "backup_daily")
 
 
 class DB:
@@ -192,6 +220,7 @@ class DB:
         await self._ensure_column("messages", "media_file_id", "TEXT")
         await self._ensure_column("settings", "notify_unknown", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("settings", "rich_view", "INTEGER NOT NULL DEFAULT 1")
+        await self._ensure_column("settings", "notify_rename", "INTEGER NOT NULL DEFAULT 1")
         for col, ddl in (
             ("kb_msg_id", "INTEGER"),               # the only message that carries "question solved"
             ("opened_at", "INTEGER NOT NULL DEFAULT 0"),
@@ -465,8 +494,49 @@ class DB:
         await self.conn.execute("DELETE FROM ignored WHERE user_id=?", (user_id,))
         await self.conn.execute("DELETE FROM settings WHERE user_id=?", (user_id,))
         await self.conn.execute("DELETE FROM support_map WHERE user_id=?", (user_id,))
+        await self.conn.execute("DELETE FROM people WHERE user_id=?", (user_id,))
+        await self.conn.execute("DELETE FROM renames WHERE user_id=?", (user_id,))
         await self.conn.commit()
         return n, paths
+
+    # ---- names of the people in the chats ----
+
+    async def person_seen(self, user_id, chat_id, name, username, ts) -> dict | None:
+        """Remember the current name. Returns the previous one if it has changed (with the number of changes in a day)."""
+        async with self.conn.execute(
+            "SELECT name, username FROM people WHERE user_id=? AND chat_id=?", (user_id, chat_id)
+        ) as c:
+            old = await c.fetchone()
+        if old and (old["name"], old["username"]) == (name, username):
+            return None
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO people (user_id, chat_id, name, username) VALUES (?,?,?,?)",
+            (user_id, chat_id, name, username),
+        )
+        if not old:
+            await self.conn.commit()
+            return None
+        await self.conn.execute(
+            "INSERT INTO renames (user_id, chat_id, old_name, old_username, ts) VALUES (?,?,?,?,?)",
+            (user_id, chat_id, old["name"], old["username"], ts),
+        )
+        await self.conn.execute(  # some people have a clock in the name: it changes every minute
+            "DELETE FROM renames WHERE user_id=? AND chat_id=? AND rowid NOT IN "
+            "(SELECT rowid FROM renames WHERE user_id=? AND chat_id=? ORDER BY ts DESC, rowid DESC LIMIT 50)",
+            (user_id, chat_id, user_id, chat_id),
+        )
+        await self.conn.commit()
+        async with self.conn.execute(
+            "SELECT COUNT(*) n FROM renames WHERE user_id=? AND chat_id=? AND ts>?", (user_id, chat_id, ts - 86400)
+        ) as c:
+            return {**dict(old), "today": (await c.fetchone())["n"]}
+
+    async def renames(self, user_id, chat_id, limit=5) -> list[dict]:
+        async with self.conn.execute(
+            "SELECT old_name, old_username, ts FROM renames WHERE user_id=? AND chat_id=? "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?", (user_id, chat_id, limit),
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
 
     # ---- media retention ----
 
@@ -800,8 +870,18 @@ class DB:
         )
         await self.conn.commit()
 
-    async def add_paid(self, user_id, days, charge_id, stars, now) -> int | None:
-        """Extend the subscription. Returns new paid_until, or None for a duplicate charge."""
+    async def add_paid(self, user_id, days, charge_id, stars, now, sub=None) -> int | None:
+        """Extend the subscription. Returns new paid_until, or None for a duplicate charge.
+
+        sub: (payload, when Telegram charges next, is it the first payment) for a payment with auto-renewal.
+        """
+        real_charge = charge_id
+        if sub:
+            known = await self.sub_by_payload(sub[0])
+            async with self.conn.execute("SELECT 1 FROM payments WHERE charge_id=?", (charge_id,)) as c:
+                repeated = await c.fetchone()
+            if known and repeated and known["expires"] < sub[1]:
+                charge_id = f"{charge_id}#{sub[1]}"  # a renewal under the old number is still a new payment
         cur = await self.conn.execute(
             "INSERT OR IGNORE INTO payments (charge_id, user_id, stars, ts) VALUES (?,?,?,?)",
             (charge_id, user_id, stars, now),
@@ -814,8 +894,59 @@ class DB:
             "UPDATE access SET paid_until = MAX(?, paid_until, trial_until) + ? WHERE user_id=?",
             (now, days * 86400, user_id),
         )
+        if sub:
+            await self.conn.execute(
+                "INSERT INTO star_subs (payload, user_id, stars, first_charge, last_charge, expires, state) "
+                "VALUES (?,?,?,?,?,?,'active') ON CONFLICT(payload) DO UPDATE SET stars=excluded.stars, "
+                "first_charge=CASE WHEN ? THEN excluded.first_charge ELSE first_charge END, "
+                "last_charge=excluded.last_charge, expires=excluded.expires, state='active'",
+                (sub[0], user_id, stars, real_charge, real_charge, sub[1], int(sub[2])),
+            )
         await self.conn.commit()
         return (await self.get_access(user_id))["paid_until"]
+
+    # ---- auto-renewal ----
+
+    async def _sub(self, where, args) -> dict | None:
+        async with self.conn.execute(f"SELECT * FROM star_subs WHERE {where} ORDER BY expires DESC LIMIT 1", args) as c:
+            r = await c.fetchone()
+            return dict(r) if r else None
+
+    async def auto_sub(self, user_id, now) -> dict | None:
+        """The subscription Telegram is going to renew. Long overdue: it is over, only the news about it was missed."""
+        return await self._sub("user_id=? AND state='active' AND expires>?", (user_id, now - 2 * 86400))
+
+    async def sub_by_payload(self, payload) -> dict | None:
+        return await self._sub("payload=?", (payload,))
+
+    async def sub_by_charge(self, charge_id) -> dict | None:
+        charge = charge_id.split("#")[0]
+        return await self._sub("first_charge=? OR last_charge=?", (charge, charge))
+
+    async def live_subs(self, user_id, now) -> list[dict]:
+        async with self.conn.execute(
+            "SELECT * FROM star_subs WHERE user_id=? AND expires>?", (user_id, now - 2 * 86400)
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def sub_state(self, payload, state) -> bool:
+        """True if the state has really changed."""
+        cur = await self.conn.execute(
+            "UPDATE star_subs SET state=? WHERE payload=? AND state<>?", (state, payload, state)
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def subs_to_remind(self, now, ahead) -> list[dict]:
+        async with self.conn.execute(
+            "SELECT * FROM star_subs WHERE state='active' AND expires>? AND expires<=? AND reminded<>expires",
+            (now, now + ahead),
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def sub_reminded(self, payload, expires):
+        await self.conn.execute("UPDATE star_subs SET reminded=? WHERE payload=?", (expires, payload))
+        await self.conn.commit()
 
     # ---- payments / refunds ----
 

@@ -10,6 +10,7 @@ TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
 REF_BONUS_DAYS = int(os.getenv("REF_BONUS_DAYS", "3"))
 REF_DAYS_TEXT = f"{REF_BONUS_DAYS} {plural(REF_BONUS_DAYS, 'день', 'дня', 'дней')}"  # "3 дня"
 PLAN_DAYS = int(os.getenv("PLAN_DAYS", "30"))
+RENEWAL_GRACE = DAY  # Telegram may charge an auto-renewal a little later than the access ends
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 
 
@@ -39,7 +40,10 @@ async def status(db: DB, user_id: int, now: int | None = None):
             a = await db.get_access(user_id)
         else:
             return False, "none", 0
-    return classify(user_id, a["free"], a["paid_until"], a["trial_until"], now)
+    result = classify(user_id, a["free"], a["paid_until"], a["trial_until"], now)
+    if result[1] == "expired" and now < a["paid_until"] + RENEWAL_GRACE and await db.auto_sub(user_id, now):
+        return True, "paid", a["paid_until"]
+    return result
 
 
 def describe(kind: str, until: int) -> str:
