@@ -21,7 +21,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from . import achievements as ach
-from . import autopay, notices, rich, updater
+from . import autopay, notices, people, rich, updater
 from .backup import backup_loop
 from .channel import channel_loop
 from .reminders import reminder_loop
@@ -234,36 +234,14 @@ async def on_business_message(msg: Message, bot: Bot, db: DB):
         if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
             return
         await store(bot, db, msg)
-        renamed = await note_name(db, conn["user_id"], msg.chat)
+        renamed = await people.note_name(db, conn["user_id"], msg.chat)
     ach.request_check(bot, db, conn["user_id"], ach.MESSAGE_DELAY)
     if renamed:
-        await tell_renamed(bot, db, conn, msg.chat, renamed)
+        await people.tell_renamed(bot, db, conn["user_id"], conn["user_chat_id"], msg.chat, renamed)
     try:
         await capture_reply_media(bot, db, msg, conn)
     except Exception:
         log.exception("failed to save media from a reply")
-
-
-RENAMES_A_DAY = 3  # a clock in the name changes every minute: only the first few are reported
-
-
-async def note_name(db: DB, owner: int, chat) -> dict | None:
-    """The previous name of the person, if it has changed since the last message."""
-    name = (chat.full_name or "").strip()
-    if chat.type != "private" or chat.id == owner or not name:
-        return None
-    return await db.person_seen(owner, chat.id, name, chat.username, int(time.time()))
-
-
-async def tell_renamed(bot: Bot, db: DB, conn, chat, old: dict):
-    owner = conn["user_id"]
-    s = await db.get_settings(owner)
-    if old["today"] > RENAMES_A_DAY or not s["notify_rename"] or not (await status(db, owner))[0]:
-        return  # the history of names is kept anyway
-    name, now, to = chat.full_name.strip(), int(time.time()), conn["user_chat_id"]
-    if not (s["rich_view"] and await rich.send(bot, to, notices.renamed_blocks(chat.id, old, name, chat.username, now))):
-        await safe(bot.send_message, to, notices.renamed_html(old, name, chat.username, now),
-                   reply_markup=notices.renamed_keyboard(chat.id, name, chat.username))
 
 
 async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
@@ -496,6 +474,8 @@ async def selfcheck():
             build_dispatcher(db).resolve_used_update_types()
             await db.get_settings(1)
             await db.ach_metrics(1)
+            await db.people_due(1)
+            await db.person_owners(1)
         finally:
             await db.close()
 
@@ -543,6 +523,7 @@ async def main():
     task4 = asyncio.create_task(ach.achievements_loop(bot, db))
     task5 = asyncio.create_task(updater.after_start(bot, db, ADMINS))
     task6 = asyncio.create_task(updater.auto_loop(bot, db, ADMINS))
+    task7 = asyncio.create_task(people.people_loop(bot, db))
     updater.attach(dp)
     try:
         await dp.start_polling(
@@ -550,7 +531,7 @@ async def main():
             tasks_shutdown_timeout=20,  # finish the updates already taken before the database is closed
         )
     finally:
-        for t in (task, task2, task3, task4, task5, task6):
+        for t in (task, task2, task3, task4, task5, task6, task7):
             t.cancel()
         await db.close()
         await bot.session.close()

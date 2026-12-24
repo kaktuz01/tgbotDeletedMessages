@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS renames (
     old_username TEXT,
     ts INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_people_chat ON people (chat_id);
 CREATE INDEX IF NOT EXISTS idx_renames_chat ON renames (user_id, chat_id, ts);
 """
 SCHEMA += """
@@ -185,7 +186,7 @@ CREATE INDEX IF NOT EXISTS idx_edits_msg ON edits (connection_id, chat_id, messa
 CREATE INDEX IF NOT EXISTS idx_msg_media ON messages (date) WHERE media_path IS NOT NULL;
 """
 
-SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_rename", "notify_own", "notify_unknown", "rich_view", "backup_daily")
+SETTING_FIELDS = ("notify_deleted", "notify_edited", "notify_rename", "notify_photo", "notify_own", "notify_unknown", "rich_view", "backup_daily")
 
 
 class DB:
@@ -221,6 +222,10 @@ class DB:
         await self._ensure_column("settings", "notify_unknown", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("settings", "rich_view", "INTEGER NOT NULL DEFAULT 1")
         await self._ensure_column("settings", "notify_rename", "INTEGER NOT NULL DEFAULT 1")
+        await self._ensure_column("settings", "notify_photo", "INTEGER NOT NULL DEFAULT 1")
+        await self._ensure_column("people", "photo_uid", "TEXT")   # NULL: not looked at yet, '': no photo
+        await self._ensure_column("people", "photo_path", "TEXT")
+        await self._ensure_column("people", "checked", "INTEGER NOT NULL DEFAULT 0")
         for col, ddl in (
             ("kb_msg_id", "INTEGER"),               # the only message that carries "question solved"
             ("opened_at", "INTEGER NOT NULL DEFAULT 0"),
@@ -510,10 +515,11 @@ class DB:
         if old and (old["name"], old["username"]) == (name, username):
             return None
         await self.conn.execute(
-            "INSERT OR REPLACE INTO people (user_id, chat_id, name, username) VALUES (?,?,?,?)",
+            "INSERT INTO people (user_id, chat_id, name, username) VALUES (?,?,?,?) "
+            "ON CONFLICT(user_id, chat_id) DO UPDATE SET name=excluded.name, username=excluded.username",
             (user_id, chat_id, name, username),
         )
-        if not old:
+        if not old or not old["name"]:  # an empty name: known only from old messages
             await self.conn.commit()
             return None
         await self.conn.execute(
@@ -530,6 +536,46 @@ class DB:
             "SELECT COUNT(*) n FROM renames WHERE user_id=? AND chat_id=? AND ts>?", (user_id, chat_id, ts - 86400)
         ) as c:
             return {**dict(old), "today": (await c.fetchone())["n"]}
+
+    async def seed_people(self, since):
+        """Chats with recent messages; the names are filled in at the first look."""
+        async with self.reader.execute(
+            "SELECT DISTINCT c.user_id, m.chat_id FROM connections c JOIN messages m ON m.connection_id=c.id "
+            "WHERE c.is_enabled=1 AND m.date>=? AND m.chat_id>0 AND m.chat_id<>c.user_id", (since,)
+        ) as c:
+            rows = [tuple(r) for r in await c.fetchall()]
+        await self.conn.executemany("INSERT OR IGNORE INTO people (user_id, chat_id, name) VALUES (?,?,'')", rows)
+        await self.conn.commit()
+
+    _WATCHED = ("EXISTS (SELECT 1 FROM connections c WHERE c.user_id=p.user_id AND c.is_enabled=1) "
+                "AND NOT EXISTS (SELECT 1 FROM ignored i WHERE i.user_id=p.user_id AND i.chat_id=p.chat_id)")
+
+    async def people_due(self, before, limit=500) -> list[int]:
+        async with self.conn.execute(
+            f"SELECT p.chat_id FROM people p WHERE p.checked<? AND {self._WATCHED} "
+            "GROUP BY p.chat_id ORDER BY MIN(p.checked) LIMIT ?", (before, limit)
+        ) as c:
+            return [r["chat_id"] for r in await c.fetchall()]
+
+    async def person_owners(self, chat_id) -> list[dict]:
+        """Everybody who talks to this person and has the bot connected."""
+        async with self.conn.execute(
+            "SELECT p.*, c.id AS connection_id, c.user_chat_id FROM people p "
+            "JOIN connections c ON c.user_id=p.user_id AND c.is_enabled=1 "
+            f"WHERE p.chat_id=? AND {self._WATCHED} GROUP BY p.user_id", (chat_id,)
+        ) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def people_checked(self, chat_id, ts):
+        await self.conn.execute("UPDATE people SET checked=? WHERE chat_id=?", (ts, chat_id))
+        await self.conn.commit()
+
+    async def set_photo(self, user_id, chat_id, uid, path) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE people SET photo_uid=?, photo_path=? WHERE user_id=? AND chat_id=?", (uid, path, user_id, chat_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
 
     async def renames(self, user_id, chat_id, limit=5) -> list[dict]:
         async with self.conn.execute(

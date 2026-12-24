@@ -137,6 +137,11 @@ def renamed_html(old: dict, name: str, username: str | None, now: int) -> str:
     return f"<b>{esc(_rename_title(old, name, username))}</b>\n" + "\n".join(lines) + f"\n<i>Заметил {when(now, now)}</i>"
 
 
+def photo_html(name: str, had: bool, has: bool, now: int) -> str:
+    what = "новая аватарка" if had and has else ("появилась аватарка" if has else "аватарки больше нет")
+    return f"<b>🖼 {esc(_short(name))}: {what}</b>\n<i>Заметил {when(now, now)}</i>"
+
+
 def renamed_keyboard(chat_id: int, name: str, username: str | None) -> InlineKeyboardMarkup:
     return keyboard(_rename_row(chat_id, name, username), False)
 
