@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import logging
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -9,10 +10,11 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot
-from aiogram.types import FSInputFile
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .billing import ADMINS, status
-from .storage import cleanup_media
+from .logsetup import log_file
+from .storage import MEDIA_RETENTION_DAYS, cleanup_media, disk_level, disk_report, human
 from .db import DB
 from .safe import safe
 from .util import get_tz
@@ -166,10 +168,40 @@ async def backup_tick(bot: Bot, db: DB, now: int | None = None):
     await full_backup_tick(bot, db, now)
 
 
+async def disk_tick(bot: Bot, db: DB, now: int | None = None, report: dict | None = None) -> bool:
+    """Tell admins that the disk is running out: once a day, and at once when it becomes critical."""
+    now = now or int(time.time())
+    s = report or await asyncio.to_thread(
+        disk_report, db.path, os.getenv("MEDIA_DIR", "data/media"), str(log_file().parent))
+    level, left = disk_level(s)
+    told_level, told_at = (int(x) for x in (await db.kv_get("disk_alert", "0:0")).split(":"))
+    if level == 0:
+        if told_level:
+            await db.kv_set("disk_alert", "0:0")  # space is back: the next time is news again
+        return False
+    if level <= told_level and now - told_at < DAY:
+        return False
+    log.warning("disk space: level %s, %s left", level, human(left))
+    head = ("🚨 <b>Место на диске почти закончилось</b>\nЕсли оно закончится совсем, бот перестанет сохранять сообщения."
+            if level == 2 else "💾 <b>Заканчивается место на диске</b>")
+    text = (f"{head}\n\nОсталось: <b>{human(left)}</b>\n"
+            f"Занимает бот: {human(s['bot'])} (медиа {human(s['media'])}, база {human(s['db'])})\n\n"
+            "Что можно сделать:\n• увеличить диск или тариф на хостинге\n"
+            + (f"• хранить фото и видео меньше {MEDIA_RETENTION_DAYS} дн.: переменная <code>MEDIA_RETENTION_DAYS</code>"
+               if MEDIA_RETENTION_DAYS > 0 else
+               "• включить автоочистку фото и видео: переменная <code>MEDIA_RETENTION_DAYS</code>, например 30"))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👑 Админ", callback_data="adm")]])
+    results = [await safe(bot.send_message, admin, text, reply_markup=kb) for admin in ADMINS]
+    if not any(r is not None for r in results):
+        return False
+    await db.kv_set("disk_alert", f"{level}:{now}")
+    return True
+
+
 async def backup_loop(bot: Bot, db: DB):
     await asyncio.sleep(60)
     while True:
-        for job in (backup_tick(bot, db), cleanup_media(db)):
+        for job in (backup_tick(bot, db), cleanup_media(db), disk_tick(bot, db)):
             try:
                 await job
             except Exception:

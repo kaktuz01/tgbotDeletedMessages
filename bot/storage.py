@@ -69,6 +69,23 @@ def disk_report(db_path: str, media_dir: str, log_dir: str) -> dict:
     return sizes
 
 
+MB = 1024 * 1024
+
+
+def disk_level(s: dict) -> tuple[int, int]:
+    """(level, bytes left); level: 0 fine, 1 running out, 2 almost nothing left."""
+    left, level = s["disk_free"], 0
+    if left < 300 * MB:
+        level = 2
+    elif left < 1024 * MB:
+        level = 1
+    if s.get("quota"):  # the plan's limit is usually much smaller than the server's disk
+        quota_left = max(0, s["quota"] - s["bot"])
+        level = max(level, 2 if quota_left < s["quota"] * 0.03 else 1 if quota_left < s["quota"] * 0.10 else 0)
+        left = min(left, quota_left)
+    return level, left
+
+
 def format_report(s: dict) -> str:
     lines = [
         f"💾 Данные бота: <b>{human(s['bot'])}</b> "

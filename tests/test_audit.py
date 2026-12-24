@@ -335,8 +335,33 @@ async def main():
         finally:
             M.ach.evaluate = real
 
+    async def disk_alert():
+        from bot.storage import disk_level
+
+        G, M_ = 1024 ** 3, 1024 ** 2
+
+        def rep(free=50 * G, used=0, quota=0):
+            r = {"bot": used, "db": 0, "media": used, "logs": 0, "disk_free": free, "disk_used": 0, "disk_total": 100 * G}
+            return {**r, "quota": quota} if quota else r
+
+        assert disk_level(rep()) == (0, 50 * G) and disk_level(rep(free=900 * M_))[0] == 1 and disk_level(rep(free=100 * M_))[0] == 2
+        assert disk_level(rep(used=8 * G, quota=10 * G))[0] == 0
+        assert disk_level(rep(used=int(9.2 * G), quota=10 * G))[0] == 1 and disk_level(rep(used=11 * G, quota=10 * G)) == (2, 0)
+
+        async def tick(hours, **kw):
+            CALLS.clear()
+            told = await B.disk_tick(bot, db, now + hours * 3600, rep(**kw))
+            assert told == bool(sent("SendMessage", 99)) and not sent("SendMessage", 10), CALLS
+            return told
+
+        assert not await tick(0) and await tick(1, free=900 * M_) and not await tick(2, free=900 * M_), "once a day"
+        assert await tick(3, free=100 * M_) and "🚨" in sent("SendMessage", 99)[0]["text"], "critical: at once"
+        assert not await tick(4, free=900 * M_) and await tick(28, free=100 * M_)
+        assert not await tick(29) and await tick(30, free=900 * M_), "news again after the space was back"
+        await B.disk_tick(bot, db)  # the real disk: must not fail
+
     failed = 0
-    for check in (achievement_numbers, a_deletion_is_checked_sooner_than_messages, backup_is_private, payment_while_entering_a_nick, paid_days_are_added_to_the_trial, failed_payment_is_reported,
+    for check in (disk_alert, achievement_numbers, a_deletion_is_checked_sooner_than_messages, backup_is_private, payment_while_entering_a_nick, paid_days_are_added_to_the_trial, failed_payment_is_reported,
                   refund_already_done_in_telegram, order_after_restart, reply_to_an_ordinary_big_video, big_backup_warns_once_a_day,
                   saving_works_during_a_backup, nick_conflict_keeps_other_writes, safe_never_raises, admin_only, only_own_chats,
                   delete_data_removes_files_too):
