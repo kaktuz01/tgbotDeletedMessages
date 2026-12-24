@@ -137,6 +137,11 @@ def when_text(slot: int) -> str:
 # ---------------- rendering ----------------
 
 def _bg(w: int, h: int) -> Image.Image:
+    return _bg_cached(w, h).copy()  # the caller draws on it
+
+
+@lru_cache(maxsize=4)
+def _bg_cached(w: int, h: int) -> Image.Image:
     base = Image.new("RGB", (2, 2))
     base.putpixel((0, 0), (49, 29, 120))
     base.putpixel((1, 0), (30, 27, 75))
@@ -194,7 +199,7 @@ def render_cover(title: str, subtitle: str = "", tag: str = "СЕЙВИК | ФИ
             y += 48
     d.text((pad, h - 80), "Сейвик — ничего не пропадёт", font=_font("SemiBold", 30), fill=(196, 181, 253))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    img.convert("RGB").save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
 
 

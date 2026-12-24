@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import time
-from collections import Counter
 from datetime import datetime
 
 from aiogram import BaseMiddleware, Bot, F, Router
@@ -342,7 +341,7 @@ async def _send_recap(cb: CallbackQuery, bot: Bot, db: DB, chat_id: int | None):
     await safe(cb.answer, "Готовлю итоги…")
     me = await bot.me()
     stats = await asyncio.to_thread(compute, rows, uid)
-    chat_name = rows[0]["chat_name"] if chat_id is not None else None
+    chat_name = max(rows, key=lambda r: r["date"])["chat_name"] if chat_id is not None else None
     subtitle = f"чат: {chat_name}" if chat_name else "мой год в Telegram"
     png = await asyncio.to_thread(render_card, stats, year, subtitle, me.username, chat_id is not None)
     kb = InlineKeyboardBuilder()
@@ -372,11 +371,10 @@ async def recap_all(cb: CallbackQuery, bot: Bot, db: DB):
 async def recap_chats(cb: CallbackQuery, db: DB):
     year = recap_year() or datetime.now(get_tz()).year
     start, end = year_bounds(year)
-    rows = await db.recap_rows(cb.from_user.id, start, end)
-    top = Counter((r["chat_id"], r["chat_name"] or str(r["chat_id"])) for r in rows).most_common(10)
+    top = await db.recap_chats(cb.from_user.id, start, end)
     kb = InlineKeyboardBuilder()
-    for (chat_id, name), n in top:
-        kb.button(text=f"{name[:28]} · {n}", callback_data=f"yrh:{chat_id}")
+    for r in top:
+        kb.button(text=f"{(r['chat_name'] or str(r['chat_id']))[:28]} · {r['n']}", callback_data=f"yrh:{r['chat_id']}")
     kb.button(text="🏠 Меню", callback_data="m")
     kb.adjust(1)
     text = (

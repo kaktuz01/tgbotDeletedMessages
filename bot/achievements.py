@@ -97,10 +97,10 @@ async def evaluate(bot: Bot, db: DB, user_id: int, now: int | None = None) -> li
 
 async def _evaluate(bot: Bot, db: DB, user_id: int, now: int | None) -> list[dict]:
     now = now or int(time.time())
+    await _record_seasonal(db, user_id, now)  # also without access: this day will not come again
     active, kind, _ = await status(db, user_id, now)
     if not active or not has_access_kind(kind):
         return []  # progress keeps counting in the data; unlocks happen when access returns
-    await _record_seasonal(db, user_id, now)
     m = await metrics(db, user_id, now)
     have = await db.ach_get(user_id)
     initial = (await db.kv_get(f"ach_init:{user_id}")) is None
@@ -282,7 +282,7 @@ def bar(value: int, prev: int, nxt: int | None, width: int = 10) -> str:
 
 
 def progress_text(p: dict) -> str:
-    lines = [f"🏆 <b>Ачивки</b>", "━━━━━━━━━━━━━━━━",
+    lines = ["🏆 <b>Ачивки</b>", "━━━━━━━━━━━━━━━━",
              f"Открыто: <b>{p['opened']}</b> из {p['total']}"
              + (f" · 🎁 получено бонусов: {p['days']} {plural(p['days'], 'день', 'дня', 'дней')}" if p["days"] else "")]
     for r in p["rows"]:
@@ -373,7 +373,7 @@ def _footer(img: Image.Image, bot_username: str, h: int, pad: int):
 
 def _png(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    img.convert("RGB").save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
 
 

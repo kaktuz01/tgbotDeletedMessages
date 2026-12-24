@@ -26,7 +26,8 @@ async def safe(call, *args, retries: int = 4, **kwargs):
             await asyncio.sleep(2 ** attempt)
         except AiogramError as e:
             # blocked bot, "message is not modified", too-old callback, migrated group, etc. - retrying won't help
-            log.warning("%s: %s", getattr(call, "__name__", call), e)
+            harmless = "message is not modified" in str(e) or "query is too old" in str(e)
+            log.log(logging.INFO if harmless else logging.WARNING, "%s: %s", getattr(call, "__name__", call), e)
             return None
     log.error("gave up after %s attempts: %s", retries, getattr(call, "__name__", call))
     return None

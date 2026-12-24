@@ -74,9 +74,31 @@ def extract_media(msg: Message):
         obj = getattr(msg, kind)
         if obj:
             name = getattr(obj, "file_name", None)
-            ext = Path(name).suffix if name else DEFAULT_EXT.get(kind, "")
+            ext = Path(name).suffix[:12] if name else DEFAULT_EXT.get(kind, "")  # a very long one is not a valid file name
             return kind, obj.file_id, ext, getattr(obj, "file_size", None)
     return None, None, None, None
+
+
+def message_text(msg: Message) -> str | None:
+    """The text to keep. Messages without a text or a file are described, otherwise a deletion would show "(пусто)"."""
+    if msg.text or msg.caption:
+        return msg.text or msg.caption
+    if msg.contact:
+        c = msg.contact
+        return f"👤 Контакт: {' '.join(x for x in (c.first_name, c.last_name) if x)}, {c.phone_number}"
+    if msg.venue:
+        return f"📍 Место: {msg.venue.title}, {msg.venue.address}"
+    if msg.location:
+        return f"📍 Геопозиция: {msg.location.latitude:.6f}, {msg.location.longitude:.6f}"
+    if msg.poll:
+        return "\n".join([f"📊 Опрос: {msg.poll.question}"] + [f"• {o.text}" for o in msg.poll.options])
+    if msg.checklist:
+        return "\n".join([f"☑️ Список: {msg.checklist.title}"] + [f"• {t.text}" for t in msg.checklist.tasks])
+    if msg.dice:
+        return f"{msg.dice.emoji} Выпало: {msg.dice.value}"
+    if msg.story:
+        return "📖 История"
+    return None
 
 
 async def download_media(bot: Bot, db: DB, key: tuple, file_id: str, dest: Path):
@@ -110,7 +132,7 @@ async def store(bot: Bot, db: DB, msg: Message):
         from_id=msg.from_user.id if msg.from_user else None,
         from_name=full_name(msg.from_user),
         date=int(msg.date.timestamp()),
-        text=msg.text or msg.caption,
+        text=message_text(msg),
         media_kind=kind,
         media_path=None,
         media_file_id=file_id,
@@ -275,13 +297,15 @@ async def capture_reply_media(bot: Bot, db: DB, msg: Message, conn) -> bool:
 
 @router.edited_business_message()
 async def on_edited(msg: Message, bot: Bot, db: DB):
-    cid, new_text = msg.business_connection_id, msg.text or msg.caption
+    cid, new_text = msg.business_connection_id, message_text(msg)
     async with _chat_locks(cid, msg.chat.id):
         conn = await get_conn(bot, db, cid)
         if conn is None or await db.is_ignored(conn["user_id"], msg.chat.id):
             return
         old = await db.get_message(cid, msg.chat.id, msg.message_id)
         changed = old is not None and old["text"] != new_text
+        if msg.location or (old is not None and old["text"] is None and not (msg.text or msg.caption)):
+            changed = False  # a live location just moves; the other case was saved before such messages were described
         if changed:
             await db.mark_edited(cid, msg.chat.id, msg.message_id, old["text"], int(msg.date.timestamp()))
         await store(bot, db, msg)
@@ -297,8 +321,13 @@ async def on_edited(msg: Message, bot: Bot, db: DB):
         return
     now, chat = int(time.time()), conn["user_chat_id"]
     if not (s["rich_view"] and await rich.send(bot, chat, notices.edited_blocks(old, new_text, own, now))):
-        await safe(bot.send_message, chat, notices.edited_html(old, new_text, own, now),
-                   reply_markup=notices.keyboard(old, own))
+        await send_parts(bot, chat, notices.edited_parts(old, new_text, own, now), notices.keyboard(old, own))
+
+
+async def send_parts(bot: Bot, chat: int, parts: list[str], markup):
+    """Ordinary messages one after another, the buttons are under the last one."""
+    for i, text in enumerate(parts, 1):
+        await safe(bot.send_message, chat, text, reply_markup=markup if i == len(parts) else None)
 
 
 def _media_source(row):
@@ -319,13 +348,16 @@ async def notify_deleted(bot: Bot, chat: int, row, own: bool, rich_view: bool, n
             if await safe(getattr(bot, sender), chat, src) is None:
                 await safe(bot.send_message, chat, "⚠️ Не удалось отправить файл.")
             return
-        caption = notices.deleted_html(row, own, now, limit=700)
-        if await safe(getattr(bot, sender), chat, src, caption=caption, reply_markup=markup):
+        caption, *rest = notices.deleted_parts(row, own, now, limit=700)
+        if await safe(getattr(bot, sender), chat, src, caption=caption, reply_markup=None if rest else markup):
+            await send_parts(bot, chat, rest, markup)
             return
     if rich_view and row["text"] and not kind and await rich.send(bot, chat, notices.deleted_blocks(row, own, now)):
         return
-    lost = "\n⚠️ Не удалось отправить файл." if kind else ""
-    await safe(bot.send_message, chat, notices.deleted_html(row, own, now) + lost, reply_markup=markup)
+    parts = notices.deleted_parts(row, own, now)
+    if kind:
+        parts[-1] += "\n⚠️ Не удалось отправить файл."
+    await send_parts(bot, chat, parts, markup)
 
 
 async def notify_deleted_many(bot: Bot, chat: int, rows: list, owner: int, rich_view: bool, now: int):

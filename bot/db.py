@@ -164,16 +164,22 @@ class DB:
     def __init__(self, path: str):
         self.path = path
         self.conn: aiosqlite.Connection | None = None
+        self.reader: aiosqlite.Connection | None = None  # heavy queries: they must not hold up saving messages
 
     async def open(self):
         self.conn = await aiosqlite.connect(self.path, timeout=30)
         try:
-            await self._prepare()
+            if await self._prepare() == "wal":
+                self.reader = await aiosqlite.connect(self.path, timeout=30)
+                self.reader.row_factory = aiosqlite.Row
+                await self.reader.execute("PRAGMA query_only=ON")
+            else:  # without WAL a second connection would only get in the way
+                self.reader = self.conn
         except BaseException:
             await self.close()  # otherwise the connection's thread keeps a failed process hanging forever
             raise
 
-    async def _prepare(self):
+    async def _prepare(self) -> str:
         self.conn.row_factory = aiosqlite.Row
         # WAL: saving messages does not wait for a long read such as a backup
         async with self.conn.execute("PRAGMA journal_mode=WAL") as c:
@@ -200,6 +206,7 @@ class DB:
         await self._ensure_column("access", "remind_until", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("access", "remind_stage", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
+        return mode
 
     async def _ensure_column(self, table: str, column: str, ddl: str):
         async with self.conn.execute(f"PRAGMA table_info({table})") as c:
@@ -208,6 +215,8 @@ class DB:
             await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     async def close(self):
+        if self.reader and self.reader is not self.conn:
+            await self.reader.close()
         if self.conn:
             await self.conn.close()
 
@@ -246,7 +255,7 @@ class DB:
 
     async def users_overview(self):
         """Everyone who uses the bot itself (not the people they chat with)."""
-        async with self.conn.execute(
+        async with self.reader.execute(
             "WITH ids AS (SELECT user_id FROM users UNION SELECT user_id FROM access "
             "UNION SELECT user_id FROM connections) "
             "SELECT i.user_id, u.username, COALESCE(u.name, a.name) AS name, "
@@ -491,7 +500,7 @@ class DB:
         return cur.rowcount > 0
 
     async def source_stats(self):
-        async with self.conn.execute(
+        async with self.reader.execute(
             "SELECT u.source, COUNT(*) AS came, "
             "SUM(EXISTS(SELECT 1 FROM connections c WHERE c.user_id=u.user_id)) AS connected, "
             "SUM(EXISTS(SELECT 1 FROM payments p WHERE p.user_id=u.user_id AND p.refunded_at=0)) AS paid, "
@@ -513,7 +522,17 @@ class DB:
         if chat_id is not None:
             q += " AND m.chat_id=?"
             args.append(chat_id)
-        async with self.conn.execute(q, args) as c:
+        async with self.reader.execute(q, args) as c:
+            return [dict(r) for r in await c.fetchall()]
+
+    async def recap_chats(self, user_id, start, end, limit=10):
+        """The chats with the most messages, each once and under its latest name."""
+        async with self.reader.execute(
+            "SELECT m.chat_id, m.chat_name, COUNT(*) n, MAX(m.date) last "
+            "FROM messages m JOIN connections c ON c.id=m.connection_id "
+            "WHERE c.user_id=? AND m.date>=? AND m.date<? GROUP BY m.chat_id ORDER BY n DESC LIMIT ?",
+            (user_id, start, end, limit),
+        ) as c:
             return [dict(r) for r in await c.fetchall()]
 
     # ---- channel autoposting ----
@@ -559,7 +578,7 @@ class DB:
                 MIN(date) AS first
                 FROM messages WHERE connection_id IN {mine}) AS msgs
         """
-        async with self.conn.execute(q, {"u": user_id}) as c:
+        async with self.reader.execute(q, {"u": user_id}) as c:
             return dict(await c.fetchone())
 
     async def add_event(self, user_id, event, ts) -> bool:
@@ -671,10 +690,11 @@ class DB:
         await self.conn.commit()
 
     async def chats(self, user_id):
-        async with self.conn.execute(
-            "SELECT m.chat_id, m.chat_name, COUNT(*) n, SUM(m.deleted) d FROM messages m "
+        async with self.reader.execute(
+            # chat_name comes from the row with the latest date (SQLite's rule for MAX), so a renamed person has the new name
+            "SELECT m.chat_id, m.chat_name, COUNT(*) n, SUM(m.deleted) d, MAX(m.date) last FROM messages m "
             "JOIN connections c ON c.id=m.connection_id WHERE c.user_id=? "
-            "GROUP BY m.chat_id ORDER BY MAX(m.date) DESC LIMIT 200",
+            "GROUP BY m.chat_id ORDER BY last DESC LIMIT 200",
             (user_id,),
         ) as c:
             return await c.fetchall()
@@ -691,17 +711,21 @@ class DB:
         if limit:
             q += " LIMIT ?"
             args.append(limit)
-        async with self.conn.execute(q, args) as c:
+        async with self.reader.execute(q, args) as c:
             rows = await c.fetchall()
         return list(reversed(rows))
 
     # ---- settings / ignore / backup ----
 
     async def get_settings(self, user_id) -> dict:
-        await self.conn.execute("INSERT OR IGNORE INTO settings (user_id) VALUES (?)", (user_id,))
-        await self.conn.commit()
-        async with self.conn.execute("SELECT * FROM settings WHERE user_id=?", (user_id,)) as c:
-            return dict(await c.fetchone())
+        for _ in range(2):
+            async with self.conn.execute("SELECT * FROM settings WHERE user_id=?", (user_id,)) as c:
+                r = await c.fetchone()
+            if r:
+                return dict(r)
+            await self.conn.execute("INSERT OR IGNORE INTO settings (user_id) VALUES (?)", (user_id,))  # first time
+            await self.conn.commit()
+        raise RuntimeError(f"no settings for {user_id}")
 
     async def toggle_setting(self, user_id, field):
         if field not in SETTING_FIELDS:
@@ -744,16 +768,16 @@ class DB:
             return await c.fetchall()
 
     async def chat_name(self, user_id, chat_id) -> str:
-        async with self.conn.execute(
+        async with self.reader.execute(
             "SELECT m.chat_name FROM messages m JOIN connections c ON c.id=m.connection_id "
-            "WHERE c.user_id=? AND m.chat_id=? LIMIT 1",
+            "WHERE c.user_id=? AND m.chat_id=? ORDER BY m.date DESC LIMIT 1",
             (user_id, chat_id),
         ) as c:
             r = await c.fetchone()
         return (r["chat_name"] if r else None) or str(chat_id)
 
     async def chat_stats(self, user_id, chat_id):
-        async with self.conn.execute(
+        async with self.reader.execute(
             "SELECT COUNT(*) n, COALESCE(SUM(m.deleted),0) d, COALESCE(SUM(m.edited),0) e "
             "FROM messages m JOIN connections c ON c.id=m.connection_id "
             "WHERE c.user_id=? AND m.chat_id=?",

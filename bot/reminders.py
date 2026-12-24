@@ -6,7 +6,7 @@ import time
 from aiogram import Bot
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .billing import PLAN_DAYS, PRICE_STARS, REF_BONUS_DAYS, REF_DAYS_TEXT, classify
+from .billing import PLAN_DAYS, PRICE_STARS, REF_DAYS_TEXT, classify
 from .db import DB
 from .safe import safe
 from .util import fmt_date, plural

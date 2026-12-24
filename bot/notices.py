@@ -10,7 +10,7 @@ from datetime import datetime
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import rich
-from .util import esc, get_tz, plural, quote
+from .util import cut, esc, get_tz, plural, quote, tg_len
 
 BULK_FROM = 3             # this many deletions at once are shown as one message
 BULK_CHARS = 25_000       # Telegram's limit is 32 768 characters in a rich message
@@ -92,6 +92,20 @@ def deleted_html(row, own: bool, now: int, limit: int = 3000) -> str:
     return f"<b>{esc(_deleted_title(row, own))}</b>\n{body}<i>{esc(_footer(row, own, now, 'удалено'))}</i>"
 
 
+def _rest(text: str) -> list[str]:
+    """What did not fit into the first message, as further messages."""
+    out = []
+    while text:
+        head, text = cut(text, 3500)
+        out.append(quote(head, 3500))
+    return out
+
+
+def deleted_parts(row, own: bool, now: int, limit: int = 3000) -> list[str]:
+    """The notification as ordinary messages: the text is never cut, the end of a long one goes to the next message."""
+    return [deleted_html(row, own, now, limit)] + _rest(cut(row["text"], limit)[1])
+
+
 # ---------------- many deleted at once ----------------
 
 def bulk_blocks(rows: list, owner_id: int, now: int) -> list[list[dict]]:
@@ -158,3 +172,16 @@ def edited_html(row, new_text: str | None, own: bool, now: int) -> str:
     return (f"<b>✏️ {esc(_who(row, own))}: сообщение изменено</b>\n"
             f"<b>Было:</b>\n{quote(row['text'], 1500)}\n<b>Стало:</b>\n{quote(new_text, 1500)}\n"
             f"<i>{esc(_footer(row, own, now, 'изменено'))}</i>")
+
+
+def edited_parts(row, new_text: str | None, own: bool, now: int) -> list[str]:
+    """Like deleted_parts: both versions in full."""
+    old, new = row["text"] or "", new_text or ""
+    if tg_len(old) <= 1500 and tg_len(new) <= 1500:
+        return [edited_html(row, new_text, own, now)]
+    first, rest = cut(old, 3000)
+    parts = [f"<b>✏️ {esc(_who(row, own))}: сообщение изменено</b>\n<b>Было:</b>\n{quote(first, 3000)}", *_rest(rest)]
+    first, rest = cut(new, 3000)
+    parts += [f"<b>Стало:</b>\n{quote(first, 3000)}", *_rest(rest)]
+    parts[-1] += f"\n<i>{esc(_footer(row, own, now, 'изменено'))}</i>"
+    return parts

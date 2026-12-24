@@ -360,8 +360,27 @@ async def main():
         assert not await tick(29) and await tick(30, free=900 * M_), "news again after the space was back"
         await B.disk_tick(bot, db)  # the real disk: must not fail
 
+    async def new_year_without_a_subscription():
+        eve = int(datetime.datetime(2027, 1, 1, 12, tzinfo=datetime.timezone.utc).timestamp())
+        await db.upsert_connection("c60", 60, 60, True)
+        await db.start_trial(60, 3, now - 90 * 86400)  # ended long ago
+        assert await M.ach.evaluate(bot, db, 60, eve) == []
+        await db.add_paid(60, 30, "later", 30, eve + 9 * 86400)
+        got = await M.ach.evaluate(bot, db, 60, eve + 9 * 86400)
+        assert "newyear2027" in [u["id"] for u in got], got
+
+    async def heavy_queries_do_not_block_saving():
+        assert db.reader is not db.conn
+        slow = asyncio.create_task(db.reader.execute_fetchall(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 6000000) SELECT COUNT(*) FROM n"))
+        await asyncio.sleep(0.05)
+        t = time.time()
+        await feed(business_message=bmsg(777, BOB, "quick"))
+        assert await db.get_message("c1", 77, 777) and not slow.done() and time.time() - t < 0.5, (slow.done(), time.time() - t)
+        await slow
+
     failed = 0
-    for check in (disk_alert, achievement_numbers, a_deletion_is_checked_sooner_than_messages, backup_is_private, payment_while_entering_a_nick, paid_days_are_added_to_the_trial, failed_payment_is_reported,
+    for check in (new_year_without_a_subscription, heavy_queries_do_not_block_saving, disk_alert, achievement_numbers, a_deletion_is_checked_sooner_than_messages, backup_is_private, payment_while_entering_a_nick, paid_days_are_added_to_the_trial, failed_payment_is_reported,
                   refund_already_done_in_telegram, order_after_restart, reply_to_an_ordinary_big_video, big_backup_warns_once_a_day,
                   saving_works_during_a_backup, nick_conflict_keeps_other_writes, safe_never_raises, admin_only, only_own_chats,
                   delete_data_removes_files_too):

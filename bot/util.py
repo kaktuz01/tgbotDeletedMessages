@@ -64,7 +64,25 @@ def full_name(u) -> str:
     return (u.full_name or "") + (f" (@{u.username})" if u.username else "")
 
 
+def tg_len(text: str) -> int:
+    """Length the way Telegram counts it: most emoji take two."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def cut(text: str | None, limit: int) -> tuple[str, str]:
+    """(beginning that fits the limit, the rest)"""
+    text = text or ""
+    if tg_len(text) <= limit:
+        return text, ""
+    used = 0
+    for i, ch in enumerate(text):
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > limit:
+            return text[:i], text[i:]
+    return text, ""
+
+
 def quote(text, limit: int) -> str:
     """Escaped blockquote; truncated before escaping so HTML entities stay intact."""
-    text = (text or "")[:limit]
+    text = cut(text, limit)[0]
     return f"<blockquote>{esc(text)}</blockquote>" if text else "<i>(пусто)</i>"

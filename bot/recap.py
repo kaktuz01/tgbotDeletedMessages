@@ -4,6 +4,7 @@ import os
 import re
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -148,6 +149,7 @@ def caption(s: dict, year: int, chat_name: str | None = None) -> str:
 
 # ---------------- card rendering ----------------
 
+@lru_cache(maxsize=64)
 def _font(weight: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(FONTS / f"Inter-{weight}.otf"), size)
 
@@ -160,7 +162,8 @@ def _fit(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
     return text + "…"
 
 
-def _background() -> Image.Image:
+@lru_cache(maxsize=1)
+def _background_cached() -> Image.Image:
     base = Image.new("RGB", (2, 2))
     base.putpixel((0, 0), (49, 29, 120))    # top-left violet
     base.putpixel((1, 0), (30, 27, 75))     # top-right indigo
@@ -173,6 +176,10 @@ def _background() -> Image.Image:
     g.ellipse((640, 900, 1400, 1650), fill=(14, 165, 233, 90))
     glow = glow.filter(ImageFilter.GaussianBlur(120))
     return Image.alpha_composite(img, glow)
+
+
+def _background() -> Image.Image:
+    return _background_cached().copy()  # the caller draws on it
 
 
 def _panel(img: Image.Image, box, radius=34, fill=(255, 255, 255, 22), outline=(255, 255, 255, 40)):
@@ -247,8 +254,7 @@ def render_card(s: dict, year: int, subtitle: str, bot_username: str, chat_mode:
     _panel(img, (pad, y, W - pad, y + 130), fill=(124, 58, 237, 70), outline=(196, 181, 253, 90))
     d = ImageDraw.Draw(img)
     if chat_mode:
-        mine, theirs = s["mine"], s["theirs"]
-        share = round(100 * mine / s["total"]) if s["total"] else 0
+        share = round(100 * s["mine"] / s["total"]) if s["total"] else 0
         d.text((pad + 32, y + 20), "Кто пишет больше", font=_font("SemiBold", 28), fill=(221, 214, 254))
         bar_x, bar_y, bar_w = pad + 32, y + 64, W - 2 * pad - 64
         _panel(img, (bar_x, bar_y, bar_x + bar_w, bar_y + 26), radius=13, fill=(255, 255, 255, 50), outline=None)
@@ -270,5 +276,5 @@ def render_card(s: dict, year: int, subtitle: str, bot_username: str, chat_mode:
     d.text((pad, H - 62), f"@{bot_username}", font=_font("SemiBold", 30), fill=(196, 181, 253))
 
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    img.convert("RGB").save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
