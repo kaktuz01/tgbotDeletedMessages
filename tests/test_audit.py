@@ -281,7 +281,7 @@ async def main():
             raise AssertionError("self-update started by a stranger")
 
         Up.remote_info, Up.download_and_apply = remote, forbidden
-        for data in ("adm", "ul:0", "pl", "src", "nk", "nkr:20", "fbk", "mcl", "lg:300", "lg:err", "upd", "updy", "ch", "chp", "cpv:0",
+        for data in ("adm", "ul:0", "pl", "src", "nk", "nkr:20", "fbk", "mcl", "lg:300", "lg:err", "upd", "updy", "upa", "ch", "chp", "cpv:0",
                      "cpp:x", "cpd:x", "cpP:x", "cpD:x", "ex", "exb", "fd:20", "rq:1", "ry:1", "spa:20"):
             await press(data)
             bad = [c for c in CALLS if c[0] not in ("AnswerCallbackQuery",) and c[0] != "GetMe"]

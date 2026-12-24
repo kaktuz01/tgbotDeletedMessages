@@ -36,6 +36,13 @@ class UpdateError(Exception):
     """A reason, in Russian, why the update was not applied (the old version keeps running)."""
 
 
+class DownloadError(UpdateError):
+    """GitHub is not reachable right now: worth trying again later."""
+
+
+_lock = asyncio.Lock()  # the button and the automatic check must not replace files at the same time
+
+
 def attach(dp) -> None:
     global _dp
     _dp = dp
@@ -48,15 +55,24 @@ async def _get(url: str, binary: bool = False, timeout: int = 60):
             return await (r.read() if binary else r.text())
 
 
-async def remote_info() -> dict:
-    """Latest version on GitHub: version string and the last commit (any field may be None)."""
-    info = {"version": None, "sha": None, "message": None, "date": None}
+async def remote_version() -> str | None:
     try:
         txt = await _get(f"https://raw.githubusercontent.com/{REPO}/refs/heads/{BRANCH}/bot/version.py", timeout=20)
         m = re.search(r"__version__\s*=\s*[\"']([^\"']+)", txt)
-        info["version"] = m.group(1) if m else None
+        return m.group(1) if m else None
     except Exception as e:
         log.warning("cannot read remote version: %s", e)
+        return None
+
+
+def is_newer(a: str | None, b: str) -> bool:
+    """2026.12.24-10 is newer than 2026.12.24-9."""
+    return bool(a) and [int(x) for x in re.findall(r"\d+", a)] > [int(x) for x in re.findall(r"\d+", b)]
+
+
+async def remote_info() -> dict:
+    """Latest version on GitHub: version string and the last commit (any field may be None)."""
+    info = {"version": await remote_version(), "sha": None, "message": None, "date": None}
     try:
         data = json.loads(await _get(f"https://api.github.com/repos/{REPO}/commits/{quote(BRANCH, safe='')}", timeout=20))
         info["sha"] = data["sha"][:7]
@@ -91,12 +107,14 @@ def _pip_install(requirements: Path) -> None:
 
 
 def _check(new_root: Path) -> str:
-    """Import the new code in a separate Python process: catches syntax/import errors before switching."""
-    r = subprocess.run(
-        [sys.executable, "-c", "import bot.main, bot.version; print(bot.version.__version__)"],
-        cwd=new_root, capture_output=True, text=True, timeout=180,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
+    """Import the new code in a separate Python process and let it check itself: errors are caught before switching."""
+    code = ("import asyncio, bot.main as m, bot.version as v; "
+            "asyncio.run(m.selfcheck()) if hasattr(m, 'selfcheck') else None; print(v.__version__)")
+    try:
+        r = subprocess.run([sys.executable, "-c", code], cwd=new_root, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    except subprocess.TimeoutExpired as e:
+        raise UpdateError("новая версия не запускается: проверка зависла") from e
     if r.returncode != 0:
         last = (r.stderr.strip().splitlines() or ["неизвестная ошибка"])[-1]
         log.warning("new version failed to import: %s", r.stderr[-1500:])
@@ -155,8 +173,62 @@ async def download_and_apply(app_root: Path = APP_ROOT) -> str:
     try:
         data = await _get(f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/{BRANCH}", binary=True, timeout=120)
     except Exception as e:
-        raise UpdateError(f"не удалось скачать код с GitHub: {e}") from e
-    return await asyncio.to_thread(apply_update_sync, data, app_root)
+        raise DownloadError(f"не удалось скачать код с GitHub: {e}") from e
+    async with _lock:
+        return await asyncio.to_thread(apply_update_sync, data, app_root)
+
+
+# ---------------- automatic updates ----------------
+
+AUTO_EVERY = 600
+
+
+async def auto_enabled(db) -> bool:
+    return await db.kv_get("auto_update", "1") == "1"
+
+
+async def auto_tick(bot, db, admins) -> bool:
+    """Install a newer version from GitHub, if there is one. True: installed, the process is about to restart."""
+    from html import escape
+
+    from .safe import safe
+
+    if restart_requested or not await auto_enabled(db):
+        return False
+    remote = await remote_version()
+    if not is_newer(remote, __version__) or await db.kv_get("update_failed") == remote:
+        return False
+    try:
+        version = await download_and_apply()
+    except DownloadError as e:
+        log.warning("auto-update: %s", e)  # quietly try again in 10 minutes
+        return False
+    except Exception as e:
+        log.exception("auto-update to %s failed", remote)
+        await db.kv_set("update_failed", remote)  # do not try this version again and again
+        for admin in admins:
+            await safe(bot.send_message, admin,
+                       f"⚠️ Автообновление до <b>{escape(remote)}</b> не применено: {escape(str(e))[:300]}\n"
+                       f"Бот работает на прежней версии {__version__}. Эту версию он больше сам ставить не будет.")
+        return False
+    if not is_newer(version, __version__):
+        return False  # the archive on GitHub lags behind for a moment: the next check will get it
+    await db.kv_set("update_pending", json.dumps({"admin": min(admins, default=0), "admins": sorted(admins),
+                                                  "version": version, "auto": True}))
+    log.info("auto-update %s -> %s, restarting", __version__, version)
+    await request_restart()
+    return True
+
+
+async def auto_loop(bot, db, admins) -> None:
+    await asyncio.sleep(120)
+    while True:
+        try:
+            if await auto_tick(bot, db, admins):
+                return
+        except Exception:
+            log.exception("auto-update check failed")
+        await asyncio.sleep(AUTO_EVERY)
 
 
 # ---------------- restart ----------------
@@ -195,14 +267,17 @@ async def after_start(bot, db, admins) -> None:
         await db.kv_set("update_pending", "")
         try:
             p = json.loads(pending)
-            text = (f"✅ Бот перезапущен, версия <b>{__version__}</b>." if p.get("version") == __version__
+            text = (f"✅ Бот {'сам обновился' if p.get('auto') else 'перезапущен'}, версия <b>{__version__}</b>."
+                    if p.get("version") == __version__
                     else f"⚠️ Бот перезапущен, но версия <b>{__version__}</b> вместо {p.get('version')}.")
-            await safe(bot.send_message, p["admin"], text)
+            for admin in p.get("admins") or [p["admin"]]:
+                await safe(bot.send_message, admin, text, disable_notification=bool(p.get("auto")))
         except Exception:
             log.exception("bad update_pending value")
-    info = await remote_info()
-    remote = info.get("version")
-    if remote and remote != __version__ and await db.kv_get("update_notified") != remote:
+    if await auto_enabled(db):
+        return  # auto_loop installs the new version by itself
+    remote = await remote_version()
+    if is_newer(remote, __version__) and await db.kv_get("update_notified") != remote:
         await db.kv_set("update_notified", remote)
         kb = InlineKeyboardBuilder()
         kb.button(text="🔄 Обновить бота", callback_data="upd", style="success")

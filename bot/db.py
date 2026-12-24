@@ -167,6 +167,13 @@ class DB:
 
     async def open(self):
         self.conn = await aiosqlite.connect(self.path, timeout=30)
+        try:
+            await self._prepare()
+        except BaseException:
+            await self.close()  # otherwise the connection's thread keeps a failed process hanging forever
+            raise
+
+    async def _prepare(self):
         self.conn.row_factory = aiosqlite.Row
         # WAL: saving messages does not wait for a long read such as a backup
         async with self.conn.execute("PRAGMA journal_mode=WAL") as c:

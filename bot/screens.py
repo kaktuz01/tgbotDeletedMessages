@@ -162,12 +162,14 @@ def channel_blocks(channel: str, schedule: str, published: int, removed: int, ro
     return out + ([rich.footer(more)] if more else [])
 
 
-def update_blocks(current: str, remote: str | None, state: str, commit: str) -> list[dict]:
+def update_blocks(current: str, remote: str | None, state: str, commit: str, auto: bool) -> list[dict]:
     out = [rich.heading("🔄 Обновление бота"), rich.table(["Где", "Версия"], [["Работает сейчас", b(current)],
                                                                            ["На GitHub", b(remote or "—")]]),
            rich.p(b(state))]
     if commit:
         out.append(rich.p(rich.italic(f"Последнее изменение: {commit}")))
+    out.append(rich.p("Автообновление: ", b("включено"), ", проверка раз в 10 минут") if auto
+               else rich.p("Автообновление: ", b("выключено"), ", обновляйте кнопкой"))
     out.append(rich.details("Что произойдёт при обновлении", rich.lines(
         "Бот скачает код с GitHub, проверит, что он запускается, заменит файлы и перезапустится за 10–30 секунд.\n"
         "База, медиа и переменные не трогаются.\nЕсли новый код не запустится, бот останется на старой версии.")))

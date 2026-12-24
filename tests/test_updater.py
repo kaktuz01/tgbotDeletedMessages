@@ -108,7 +108,21 @@ async def main():
     assert not list(app.glob(".*.old")), "no leftovers"
     print("updater: archive installed, version reported, data kept, no leftovers: ok")
 
+    def tar_with(line):  # valid Python that fails only when it is started
+        import io, tarfile
+        src = tarfile.open(fileobj=io.BytesIO(make_tar("9999.5")), mode="r:gz")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for m in src.getmembers():
+                data = src.extractfile(m).read() if m.isfile() else None
+                if m.name.endswith("bot/db.py"):
+                    data += line.encode()
+                    m.size = len(data)
+                tf.addfile(m, io.BytesIO(data) if data is not None else None)
+        return buf.getvalue()
+
     for kind, tar, needle in (
+        ("bad database schema", tar_with('\nSCHEMA += "CREATE TABEL oops (x);"\n'), "не запускается"),
         ("broken code", make_tar("9999.2", broken=True), "не запускается"),
         ("unsafe archive", make_tar("9999.3", evil=True), "подозрительно"),
         ("new library that can't be installed", make_tar("9999.4", extra_req="no-such-package-saveik-xyz==1.0"), "пересборка"),
@@ -131,6 +145,7 @@ async def main():
     print("updater: restart command for 'python main.py' and 'python -m bot': ok")
 
     # ---- admin buttons ----
+    real_apply = Up.download_and_apply
     remote = {"version": "9999.9", "sha": "abc1234", "message": "New feature", "date": "2026-12-22"}
 
     async def fake_remote():
@@ -184,7 +199,63 @@ async def main():
     assert not restarted and any("не применено" in d["text"] and "старой версии" in d["text"] for d in sent(c, "SendMessage", 99)), c
     print("updater: admin screen with versions, admin-only, update + restart, failure keeps old version: ok")
 
-    # ---- after the restart ----
+    # ---- automatic updates ----
+    assert Up.is_newer("2026.12.24-10", "2026.12.24-9") and Up.is_newer("2027.1.2-1", "2026.12.24-9")
+    assert not Up.is_newer(cur, cur) and not Up.is_newer("2025.1.1-1", cur) and not Up.is_newer(None, cur)
+
+    async def fake_version():
+        return remote["version"]
+
+    Up.remote_version = fake_version
+    installs, outcome = [], {"result": "9999.9"}
+
+    async def auto_apply(app_root=None):
+        installs.append(1)
+        if isinstance(outcome["result"], Exception):
+            raise outcome["result"]
+        return outcome["result"]
+
+    Up.download_and_apply = auto_apply
+
+    async def tick():
+        CALLS.clear()
+        restarted.clear()
+        installs.clear()
+        return await Up.auto_tick(bot, db, {99, 98}), len(installs), len(restarted), len(sent(CALLS, "SendMessage"))
+
+    c = await feed(**cbq("upd"))
+    assert "'включено'" in str(sent(c, "EditMessageText")[0]) and "upa" in str(sent(c, "EditMessageText")[0]["reply_markup"])
+    c = await feed(**cbq("upa", USER))
+    assert await Up.auto_enabled(db), "a stranger can't switch it"
+    c = await feed(**cbq("upa"))
+    assert "'выключено'" in str(sent(c, "EditMessageText")[0]) and not await Up.auto_enabled(db)
+    assert await tick() == (False, 0, 0, 0), "switched off"
+    await feed(**cbq("upa"))
+    for version in (cur, "2020.1.1-1", None):
+        remote["version"] = version
+        assert await tick() == (False, 0, 0, 0), "same, older or unknown version: nothing to do"
+    remote["version"] = "9999.9"
+    outcome["result"] = Up.DownloadError("timeout")
+    assert await tick() == (False, 1, 0, 0) and await tick() == (False, 1, 0, 0), "no network: silent, tried again"
+    outcome["result"] = cur
+    assert await tick() == (False, 1, 0, 0), "the archive is still old: no restart loop"
+    outcome["result"] = Up.UpdateError("новая версия не запускается: <oops>")
+    assert await tick() == (False, 1, 0, 2) and "&lt;oops&gt;" in str(CALLS), "every admin is told"
+    assert await tick() == (False, 0, 0, 0), "a broken version is tried once"
+    remote["version"], outcome["result"] = "9999.10", "9999.10"
+    assert await tick() == (True, 1, 1, 0), "the fixed one is installed"
+    pending = json.loads(await db.kv_get("update_pending"))
+    assert pending["version"] == "9999.10" and pending["admins"] == [98, 99] and pending["auto"]
+    await db.kv_set("update_pending", json.dumps({**pending, "version": cur}))
+    CALLS.clear()
+    await Up.after_start(bot, db, {98, 99})
+    assert [d["chat_id"] for d in sent(CALLS, "SendMessage")] == [98, 99] and "сам обновился" in str(CALLS), CALLS
+    Up.download_and_apply = real_apply
+    print("updater: automatic: only newer, broken once, no loops, switch, all admins told: ok")
+
+    # ---- after the restart, automatic updates off ----
+    remote["version"] = "9999.9"
+    await db.kv_set("auto_update", "0")
     await db.kv_set("update_pending", json.dumps({"admin": 99, "version": cur}))
     CALLS.clear()
     await Up.after_start(bot, db, {99})

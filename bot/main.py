@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -414,6 +415,28 @@ async def on_error(event: ErrorEvent):
     return True
 
 
+def build_dispatcher(db: DB) -> Dispatcher:
+    dp = Dispatcher(db=db)
+    dp.include_router(router)
+    dp.include_router(ui_router)
+    dp.errors.register(on_error)
+    register_middlewares(dp)
+    return dp
+
+
+async def selfcheck():
+    """Run by the updater in a separate process before the new code replaces the old one (no network, no real data)."""
+    with tempfile.TemporaryDirectory() as d:
+        db = DB(str(Path(d) / "check.db"))
+        await db.open()
+        try:
+            build_dispatcher(db).resolve_used_update_types()
+            await db.get_settings(1)
+            await db.ach_metrics(1)
+        finally:
+            await db.close()
+
+
 async def main():
     setup_logging()
     token = os.getenv("BOT_TOKEN")
@@ -426,11 +449,7 @@ async def main():
     await db.open()
     bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await log_startup(bot, db, MEDIA_DIR)
-    dp = Dispatcher(db=db)
-    dp.include_router(router)
-    dp.include_router(ui_router)
-    dp.errors.register(on_error)
-    register_middlewares(dp)
+    dp = build_dispatcher(db)
     terms_cmd = [BotCommand(command="terms", description="Оферта и условия")] if OFFER_URL else []
     await safe(
         bot.set_my_commands,
@@ -460,11 +479,15 @@ async def main():
     task3 = asyncio.create_task(channel_loop(bot, db))
     task4 = asyncio.create_task(ach.achievements_loop(bot, db))
     task5 = asyncio.create_task(updater.after_start(bot, db, ADMINS))
+    task6 = asyncio.create_task(updater.auto_loop(bot, db, ADMINS))
     updater.attach(dp)
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(
+            bot, allowed_updates=dp.resolve_used_update_types(),
+            tasks_shutdown_timeout=20,  # finish the updates already taken before the database is closed
+        )
     finally:
-        for t in (task, task2, task3, task4, task5):
+        for t in (task, task2, task3, task4, task5, task6):
             t.cancel()
         await db.close()
         await bot.session.close()

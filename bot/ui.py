@@ -1354,6 +1354,8 @@ async def update_view(cb: CallbackQuery, db: DB):
     else:
         state = "🆕 Есть обновление." if remote else "⚠️ Не удалось узнать версию на GitHub — можно попробовать обновиться."
         kb.button(text="🔄 Обновить сейчас", callback_data="updy", style="success")
+    auto = await updater.auto_enabled(db)
+    kb.button(text=f"{'✅' if auto else '❌'} Автообновление", callback_data="upa")
     kb.button(text="◀ Админ", callback_data="adm")
     kb.adjust(1)
     commit = ""
@@ -1364,10 +1366,20 @@ async def update_view(cb: CallbackQuery, db: DB):
         f"Сейчас работает: <b>{BOT_VERSION}</b>\n"
         f"На GitHub: <b>{esc(remote or '—')}</b>{commit}\n\n{state}\n\n"
         "<i>Бот скачает код своей ветки с GitHub, проверит, что он запускается, заменит файлы и перезапустится "
-        "(10–30 секунд). База, медиа и переменные не трогаются. Если код не запустится — бот останется на старой версии.</i>"
+        "(10–30 секунд). База, медиа и переменные не трогаются. Если код не запустится — бот останется на старой версии.\n"
+        f"Автообновление {'включено: новая версия ставится сама, проверка раз в 10 минут' if auto else 'выключено'}.</i>"
     )
     change = f"{info['sha']} – {info.get('message') or ''}" if info.get("sha") else ""
-    await present(cb, db, screens.update_blocks(BOT_VERSION, remote, state, change), text, kb.as_markup())
+    await present(cb, db, screens.update_blocks(BOT_VERSION, remote, state, change, auto), text, kb.as_markup())
+
+
+@router.callback_query(F.data == "upa")
+async def update_auto_toggle(cb: CallbackQuery, db: DB):
+    if cb.from_user.id not in ADMINS:
+        await safe(cb.answer, "Недостаточно прав", show_alert=True)
+        return
+    await db.kv_set("auto_update", "0" if await updater.auto_enabled(db) else "1")
+    await update_view(cb, db)
 
 
 @router.callback_query(F.data == "updy")
