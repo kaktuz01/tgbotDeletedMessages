@@ -892,9 +892,24 @@ class DB:
             r = await c.fetchone()
         return (r["chat_name"] if r else None) or str(chat_id)
 
+    _FILE = ("(m.media_kind IS NOT NULL AND m.media_kind<>'sticker' "
+             "AND (m.media_path IS NOT NULL OR m.media_file_id IS NOT NULL))")
+
+    async def chat_files(self, user_id, chat_id, limit, before=None) -> tuple[list[dict], int]:
+        """(files of a chat, oldest first, just before the given (date, message_id); how many are still older)."""
+        where = f"WHERE c.user_id=? AND m.chat_id=? AND {self._FILE} AND (m.date, m.message_id) < (?, ?)"
+        base = f"FROM messages m JOIN connections c ON c.id=m.connection_id {where}"
+        args = (user_id, chat_id, *(before or (1 << 62, 1 << 62)))
+        async with self.reader.execute(f"SELECT m.* {base} ORDER BY m.date DESC, m.message_id DESC LIMIT ?", (*args, limit)) as c:
+            rows = [dict(r) for r in await c.fetchall()]
+        async with self.reader.execute(f"SELECT COUNT(*) n {base}", args) as c:
+            total = (await c.fetchone())["n"]
+        return rows[::-1], total - len(rows)
+
     async def chat_stats(self, user_id, chat_id):
         async with self.reader.execute(
-            "SELECT COUNT(*) n, COALESCE(SUM(m.deleted),0) d, COALESCE(SUM(m.edited),0) e "
+            "SELECT COUNT(*) n, COALESCE(SUM(m.deleted),0) d, COALESCE(SUM(m.edited),0) e, "
+            f"COALESCE(SUM({self._FILE}),0) f "
             "FROM messages m JOIN connections c ON c.id=m.connection_id "
             "WHERE c.user_id=? AND m.chat_id=?",
             (user_id, chat_id),

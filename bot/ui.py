@@ -27,7 +27,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import achievements as ach
-from . import autopay, rich, screens, updater
+from . import autopay, gallery, rich, screens, updater
 from .version import __version__ as BOT_VERSION
 from .backup import send_backup, send_full_backup
 from .channel import CHANNEL_ID, channel_link
@@ -639,12 +639,14 @@ async def render_chat(cb: CallbackQuery, db: DB, chat_id: int, alert: str | None
     kb.button(text="📚 Вся история", callback_data=f"x:{chat_id}:all", style="primary")
     kb.button(text="📄 Последние 100", callback_data=f"x:{chat_id}:100")
     kb.button(text="🗑 Удалённые", callback_data=f"x:{chat_id}:del")
+    if st["f"]:
+        kb.button(text=f"🖼 Фото и файлы · {st['f']}", callback_data=f"md:{chat_id}")
     kb.button(
         text="🔔 Снова следить" if ignored else "🔕 Не следить",
         callback_data=f"ci:{chat_id}:{0 if ignored else 1}",
     )
     kb.button(text="◀ К чатам", callback_data="c:0")
-    kb.adjust(1, 2, 2)
+    kb.adjust(1, 2, *([1] if st["f"] else []), 2)
     past = [f"{r['old_name']}{', @' + r['old_username'] if r['old_username'] else ''} – до {fmt_date(r['ts'])}"
             for r in await db.renames(uid, chat_id)]
     text = (
@@ -714,6 +716,48 @@ async def export(cb: CallbackQuery, db: DB):
             BufferedInputFile("\n".join(out).encode(), filename=f"chat_{chat_id}_{mode}.txt"),
         )
     await safe(cb.answer)
+
+
+_files_busy: set[int] = set()
+
+
+@router.callback_query(F.data.startswith("md:"))
+async def chat_files(cb: CallbackQuery, bot: Bot, db: DB):
+    """md:<chat> – the newest files, md:<chat>:<date>:<message> – the ones before that message."""
+    uid = cb.from_user.id
+    try:
+        chat_id, *before = (int(x) for x in cb.data[3:].split(":"))
+    except ValueError:
+        await safe(cb.answer)
+        return
+    if not (await status(db, uid))[0]:
+        await render_sub(cb, db, "🔒 Фото и файлы доступны по подписке")
+        return
+    if uid in _files_busy:
+        await safe(cb.answer, "Секунду, файлы уже отправляются…")
+        return
+    _files_busy.add(uid)
+    try:
+        rows, left = await db.chat_files(uid, chat_id, gallery.PAGE, before if len(before) == 2 else None)
+        if not rows:
+            await safe(cb.answer, "Здесь больше нет сохранённых файлов", show_alert=True)
+            return
+        await safe(cb.answer, "Отправляю…")
+        if before and isinstance(cb.message, Message):
+            await safe(cb.message.edit_reply_markup, reply_markup=None)  # this page must not be asked for twice
+        failed = await gallery.send_page(bot, uid, rows, uid, int(time.time()))
+    finally:
+        _files_busy.discard(uid)
+    kb = InlineKeyboardBuilder()
+    if left:
+        kb.button(text=f"⬇️ Показать ещё {min(left, gallery.PAGE)}", style="primary",
+                  callback_data=f"md:{chat_id}:{rows[0]['date']}:{rows[0]['message_id']}")
+    kb.button(text="◀ К чату", callback_data=f"chat:{chat_id}")
+    kb.adjust(1)
+    text = f"🖼 Отправлено файлов: <b>{len(rows) - failed}</b>" + (f", более старых осталось: <b>{left}</b>" if left else ", это все")
+    if failed:
+        text += f"\n⚠️ Не удалось отправить: {failed}. Обычно это старые файлы, которые уже удалены с сервера."
+    await safe(bot.send_message, uid, text, reply_markup=kb.as_markup())
 
 
 # ---------- settings ----------
