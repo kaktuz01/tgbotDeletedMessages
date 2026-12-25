@@ -46,6 +46,7 @@ from .legal import OFFER_URL, terms_text
 from .logsetup import log_file, only_problems, read_tail
 from .recap import caption as recap_caption
 from .recap import compute, recap_year, render_card, year_bounds
+from .notices import transcript
 from .safe import safe
 from .samples import PRESSED as SAMPLE_PRESSED
 from .samples import send_samples
@@ -703,17 +704,10 @@ async def export(cb: CallbackQuery, db: DB):
         await safe(cb.answer, "Ничего не найдено", show_alert=True)
         return
     await ach.record(cb.bot, db, cb.from_user.id, "export")
-    out = []
-    for r in rows:
-        flags = (" [удалено]" if r["deleted"] else "") + (" [изменено]" if r["edited"] else "")
-        content = r["text"] or ""
-        if r["media_kind"]:
-            content = f"[{r['media_kind']}] {content}".strip()
-        out.append(f"[{fmt_ts(r['date'])}] {r['from_name']}{flags}: {content}")
     if isinstance(cb.message, Message):
         await safe(
             cb.message.answer_document,
-            BufferedInputFile("\n".join(out).encode(), filename=f"chat_{chat_id}_{mode}.txt"),
+            BufferedInputFile(transcript(rows), filename=f"chat_{chat_id}_{mode}.txt"),
         )
     await safe(cb.answer)
 

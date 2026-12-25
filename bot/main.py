@@ -12,10 +12,13 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
+    BufferedInputFile,
     BusinessConnection,
     BusinessMessagesDeleted,
     ErrorEvent,
     FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     Message,
 )
 from dotenv import load_dotenv
@@ -396,6 +399,67 @@ async def notify_deleted_many(bot: Bot, chat: int, rows: list, owner: int, rich_
             log.exception("failed to notify about deleted message %s", row["message_id"])
 
 
+CLEAR_WAIT = 5       # seconds: a big chat is deleted by several updates in a row
+CLEAR_FROM = 3       # fewer messages are an ordinary deletion
+OLD_FROM = 10        # this many messages from before the connection are worth mentioning
+_clearing: dict[tuple, dict] = {}
+
+
+def note_clearing(bot: Bot, db: DB, cid: str, chat, rows: list):
+    """Collect the deletions of a chat; once they stop, see whether the whole chat is gone."""
+    key = (cid, chat.id)
+    c = _clearing.get(key)
+    if c is None:
+        c = _clearing[key] = {"total": 0, "missing": 0}
+        task = asyncio.create_task(_after_clearing(bot, db, key, chat))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+    c["total"] += len(rows)
+    c["missing"] += sum(r is None for r in rows)
+    c["at"] = time.monotonic()
+
+
+async def _after_clearing(bot: Bot, db: DB, key: tuple, chat):
+    cid, chat_id = key
+    try:
+        while (left := _clearing[key]["at"] + CLEAR_WAIT - time.monotonic()) > 0:
+            await asyncio.sleep(left)
+        c = _clearing.pop(key)
+        await tell_cleared(bot, db, cid, chat, c["total"], c["missing"])
+    except Exception:
+        log.exception("cannot tell about a cleared chat %s", chat_id)
+    finally:
+        _clearing.pop(key, None)
+
+
+async def tell_cleared(bot: Bot, db: DB, cid: str, chat, total: int, missing: int):
+    """Also when only the owner's own or unknown messages are gone, which ordinary notifications don't mention."""
+    known = total - missing
+    if total < CLEAR_FROM or (not known and missing < OLD_FROM):
+        return
+    conn = await db.get_connection(cid)
+    if conn is None:
+        return
+    owner, to, now = conn["user_id"], conn["user_chat_id"], int(time.time())
+    s = await db.get_settings(owner)
+    if not s["notify_deleted"] or not (await status(db, owner))[0]:
+        return
+    name = chat.full_name or await db.chat_name(owner, chat.id) or str(chat.id)
+    if not known:
+        if not s["notify_unknown"]:  # otherwise it has been said already
+            await safe(bot.send_message, to, notices.old_deleted_html(name, missing, now))
+        return
+    if await db.live_messages(cid, chat.id):
+        return  # only a part of the chat: the ordinary notification is enough
+    rows = await db.history(owner, chat.id)
+    log.info("chat %s cleared: %s messages, %s unknown", chat.id, total, missing)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 Открыть карточку чата", callback_data=f"chat:{chat.id}")]])
+    text = notices.cleared_html(name, total, missing, now)
+    data = await asyncio.to_thread(notices.transcript, rows)
+    if await safe(bot.send_document, to, BufferedInputFile(data, filename=f"chat_{chat.id}.txt"), caption=text, reply_markup=kb) is None:
+        await safe(bot.send_message, to, text.replace("в этом файле", "в карточке чата"), reply_markup=kb)
+
+
 @router.deleted_business_messages()
 async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
     cid = event.business_connection_id
@@ -411,6 +475,7 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot, db: DB):
             return
         await db.mark_deleted(cid, event.chat.id, event.message_ids)
         deleted_rows = [await db.get_message(cid, event.chat.id, mid) for mid in event.message_ids]
+    note_clearing(bot, db, cid, event.chat, deleted_rows)
     now_ts = int(time.time())
     await ach.on_deletion(db, conn["user_id"], deleted_rows, now_ts)
     ach.request_check(bot, db, conn["user_id"])

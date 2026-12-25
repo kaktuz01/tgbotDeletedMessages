@@ -165,7 +165,7 @@ async def main():
     register_middlewares(dp)
     n, mids = itertools.count(1), itertools.count(1)
     now = int(time.time())
-    M.ach.DEBOUNCE = 9999
+    M.ach.DEBOUNCE, M.CLEAR_WAIT = 9999, 0
 
     async def remote():
         return "9999.1"

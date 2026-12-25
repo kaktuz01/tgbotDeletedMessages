@@ -10,7 +10,7 @@ from datetime import datetime
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import rich
-from .util import cut, esc, get_tz, plural, quote, tg_len
+from .util import cut, esc, fmt_ts, get_tz, plural, quote, tg_len
 
 BULK_FROM = 3             # this many deletions at once are shown as one message
 BULK_CHARS = 25_000       # Telegram's limit is 32 768 characters in a rich message
@@ -104,6 +104,33 @@ def _rest(text: str) -> list[str]:
 def deleted_parts(row, own: bool, now: int, limit: int = 3000) -> list[str]:
     """The notification as ordinary messages: the text is never cut, the end of a long one goes to the next message."""
     return [deleted_html(row, own, now, limit)] + _rest(cut(row["text"], limit)[1])
+
+
+# ---------------- the whole chat is gone ----------------
+
+def transcript(rows) -> bytes:
+    """The saved correspondence as a text file."""
+    out = []
+    for r in rows:
+        flags = (" [удалено]" if r["deleted"] else "") + (" [изменено]" if r["edited"] else "")
+        content = r["text"] or ""
+        if r["media_kind"]:
+            content = f"[{r['media_kind']}] {content}".strip()
+        out.append(f"[{fmt_ts(r['date'])}] {r['from_name']}{flags}: {content}")
+    return "\n".join(out).encode()
+
+
+def cleared_html(name: str, total: int, missing: int, now: int) -> str:
+    n = f"{total} {plural(total, 'сообщение', 'сообщения', 'сообщений')}"
+    old = f"\nИз них {missing} мне неизвестны: скорее всего, они отправлены до подключения бота." if missing else ""
+    return (f"<b>🧹 {esc(_short(name))}: чат очищен</b>\nУдалено {n}.{old}\n"
+            f"Всё, что я успел сохранить, в этом файле.\n<i>Удалено {when(now, now)}</i>")
+
+
+def old_deleted_html(name: str, missing: int, now: int) -> str:
+    n = f"{missing} {plural(missing, 'сообщение', 'сообщения', 'сообщений')}"
+    return (f"<b>🧹 {esc(_short(name))}: удалено {n}</b>\nСкорее всего, они отправлены до подключения бота, поэтому их текста у меня нет."
+            f"\n<i>Удалено {when(now, now)}</i>")
 
 
 # ---------------- a new name ----------------

@@ -805,6 +805,13 @@ class DB:
         )
         await self.conn.commit()
 
+    async def live_messages(self, cid, chat_id) -> int:
+        """How many saved messages of the chat are not deleted."""
+        async with self.conn.execute(
+            "SELECT COUNT(*) n FROM messages WHERE connection_id=? AND chat_id=? AND deleted=0", (cid, chat_id)
+        ) as c:
+            return (await c.fetchone())["n"]
+
     async def chats(self, user_id):
         async with self.reader.execute(
             # chat_name comes from the row with the latest date (SQLite's rule for MAX), so a renamed person has the new name
