@@ -570,6 +570,10 @@ class DB:
         await self.conn.execute("UPDATE people SET checked=? WHERE chat_id=?", (ts, chat_id))
         await self.conn.commit()
 
+    async def person_put_off(self, chat_id, now) -> bool:
+        async with self.conn.execute("SELECT 1 FROM people WHERE chat_id=? AND checked>? LIMIT 1", (chat_id, now)) as c:
+            return await c.fetchone() is not None
+
     async def set_photo(self, user_id, chat_id, uid, path) -> bool:
         cur = await self.conn.execute(
             "UPDATE people SET photo_uid=?, photo_path=? WHERE user_id=? AND chat_id=?", (uid, path, user_id, chat_id)

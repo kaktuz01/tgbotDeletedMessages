@@ -12,7 +12,7 @@ from pathlib import Path
 
 from aiogram import Bot
 from aiogram.exceptions import AiogramError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, Chat
 from PIL import Image, ImageDraw, ImageOps
 
 from . import notices, rich
@@ -30,6 +30,8 @@ PAUSE = 1.5            # seconds between requests: Telegram must have room for t
 A_DAY = 3              # a clock in the name or in the photo changes every minute: only the first few are reported
 
 _locks = KeyedLocks()
+_rounds = {"seen": 0, "photo only": 0, "no access": 0}  # for the log
+_retried: dict[int, float] = {}                       # when a person without access was given another chance
 _no_photo_once: set[tuple[int, int]] = set()          # the photo was missing at the last look; reported if it stays so
 _photo_notices: dict[tuple[int, int], list[int]] = {}  # when the changes of a photo were noticed
 
@@ -99,6 +101,8 @@ async def note_photo(db: DB, row: dict, uid: str, load) -> tuple[bytes | None, b
     owner, chat_id, known = row["user_id"], row["chat_id"], row["photo_uid"]
     if uid:
         _no_photo_once.discard((owner, chat_id))
+    if known and uid and known.startswith("p:") != uid.startswith("p:"):
+        known = None  # the two ways to look at a person number the same photo differently: nothing to compare
     if known == uid and (not uid or await asyncio.to_thread(_keep, row["photo_path"])):
         return None
     if known and not uid and (owner, chat_id) not in _no_photo_once:
@@ -143,6 +147,38 @@ async def tell_photo(bot: Bot, db: DB, row: dict, chat, old: bytes | None, new: 
 
 # ---------------- regular look ----------------
 
+async def look_at(bot: Bot, chat_id: int):
+    """(chat or None, photo: its number, '' without one, None if unknown; file id).
+
+    Telegram shows a bot only people it has "met". Asking for the photos makes the server look for the person,
+    which may help where the simple request is refused.
+    """
+    def full(chat):
+        return chat, *((chat.photo.big_file_unique_id, chat.photo.big_file_id) if chat.photo else ("", None))
+
+    try:
+        return full(await bot.get_chat(chat_id))
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+    try:
+        photos = (await bot.get_user_profile_photos(chat_id, limit=1)).photos
+    except (TelegramBadRequest, TelegramForbiddenError):
+        return None, None, None
+    try:
+        return full(await bot.get_chat(chat_id))
+    except (TelegramBadRequest, TelegramForbiddenError):
+        # an empty answer may also mean "not shown to the bot", so it is not taken for a removed photo
+        return (None, f"p:{photos[0][-1].file_unique_id}", photos[0][-1].file_id) if photos else (None, None, None)
+
+
+async def another_chance(db: DB, chat_id: int):
+    """A person who could not be looked at has just written: Telegram may show them now."""
+    now = time.monotonic()
+    if now - _retried.get(chat_id, -CHECK_EVERY) >= CHECK_EVERY and await db.person_put_off(chat_id, int(time.time())):
+        _retried[chat_id] = now
+        await db.people_checked(chat_id, 0)
+
+
 async def check_person(bot: Bot, db: DB, chat_id: int) -> bool:
     """Look at one person for everybody who talks to them. False: no request was needed."""
     now = int(time.time())
@@ -151,22 +187,27 @@ async def check_person(bot: Bot, db: DB, chat_id: int) -> bool:
     if not rows:
         return False
     try:
-        chat = await bot.get_chat(chat_id)
+        chat, uid, file_id = await look_at(bot, chat_id)
     except TelegramRetryAfter:
         await db.people_checked(chat_id, 0)
         raise
-    except (TelegramBadRequest, TelegramForbiddenError) as e:
-        log.info("cannot look at %s: %s", chat_id, e)
+    _rounds["seen" if chat else "photo only" if uid else "no access"] += 1
+    if chat is None and uid is None:
         await db.people_checked(chat_id, now + DAY)
         return True
-    if not (chat.full_name or "").strip():
+    if chat is None:  # the name is known from the messages
+        known = next((r for r in rows if r["name"]), None)
+        if known is None:
+            return True
+        chat = Chat(id=chat_id, type="private", first_name=known["name"], username=known["username"])
+    elif not (chat.full_name or "").strip():
         return True  # a deleted account has neither a name nor a photo
     loaded: list[bytes | None] = []
 
     async def load() -> bytes | None:
         if not loaded:  # the same photo for all the owners
             try:
-                loaded.append((await bot.download(chat.photo.big_file_id, timeout=30)).read() or None)
+                loaded.append((await bot.download(file_id, timeout=30)).read() or None)
             except (AiogramError, OSError, asyncio.TimeoutError) as e:
                 log.info("cannot download the photo of %s: %s", chat_id, e)
                 loaded.append(None)
@@ -177,7 +218,7 @@ async def check_person(bot: Bot, db: DB, chat_id: int) -> bool:
             renamed = await note_name(db, row["user_id"], chat)
             if renamed:
                 await tell_renamed(bot, db, row["user_id"], row["user_chat_id"], chat, renamed)
-            photos = await note_photo(db, row, chat.photo.big_file_unique_id if chat.photo else "", load)
+            photos = await note_photo(db, row, uid, load)
             if photos:
                 await tell_photo(bot, db, row, chat, *photos)
         except Exception:
@@ -192,6 +233,9 @@ async def people_tick(bot: Bot, db: DB, pause: float = PAUSE) -> int:
         if await check_person(bot, db, chat_id):
             done += 1
             await asyncio.sleep(pause)
+    if _rounds["no access"] or _rounds["photo only"]:
+        log.info("looked at people: %s", ", ".join(f"{k} {v}" for k, v in _rounds.items()))
+    _rounds.update(dict.fromkeys(_rounds, 0))
     return done
 
 

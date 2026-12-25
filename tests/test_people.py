@@ -23,7 +23,7 @@ from aiogram.client.default import DefaultBotProperties  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.enums import ParseMode  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter  # noqa: E402
-from aiogram.types import Chat, ChatFullInfo, ChatPhoto, File, Message, Update, User  # noqa: E402
+from aiogram.types import Chat, ChatFullInfo, ChatPhoto, File, Message, PhotoSize, Update, User, UserProfilePhotos  # noqa: E402
 from PIL import Image  # noqa: E402
 
 import bot.main as M  # noqa: E402
@@ -63,6 +63,12 @@ class FakeSession(BaseSession):
             return ChatFullInfo(id=d["chat_id"], type="private", first_name=p["name"], username=p.get("username"), photo=photo, accent_color_id=1,
                                 max_reaction_count=1, accepted_gift_types={"unlimited_gifts": True, "limited_gifts": True, "unique_gifts": True,
                                                                           "premium_subscription": True, "gifts_from_channels": True})
+        if name == "GetUserProfilePhotos":
+            p = WORLD[d["user_id"]]
+            if p.get("unhide"):
+                FAIL.pop("GetChat", None)
+            ph = [[PhotoSize(file_id=p["photo"], file_unique_id="x" + p["photo"], width=9, height=9)]] if p.get("photo") else []
+            return UserProfilePhotos(total_count=len(ph), photos=ph)
         if name == "GetFile":
             return File(file_id=d["file_id"], file_unique_id="u", file_size=10, file_path=d["file_id"])
         if name == "GetMe":
@@ -202,10 +208,34 @@ async def main():
         except TelegramRetryAfter:
             pass
         assert await db.people_due(now - 1) == [77], "not forgotten"
-        FAIL["GetChat"] = lambda m: TelegramBadRequest(method=m, message="chat not found")
+        no = lambda m: TelegramBadRequest(method=m, message="chat not found")  # noqa: E731
+        FAIL.update(GetChat=no, GetUserProfilePhotos=no)
         assert not await look()
         assert await db.people_due(now + 3600) == [], "tomorrow"
-        del FAIL["GetChat"]
+        await says(10, 77)
+        assert await db.people_due(now + 3600) == [77], "has written: another chance"
+        await look()
+        await says(10, 77)
+        assert await db.people_due(now + 3600) == [], "but not on every message"
+        FAIL.clear()
+
+    async def people_shown_only_by_photos():
+        await new_day()
+        await look()
+        no = lambda m: TelegramBadRequest(method=m, message="chat not found")  # noqa: E731
+        FAIL["GetChat"] = no
+        assert not await look(), "another numbering is not a new photo"
+        WORLD[77]["photo"] = "red" if WORLD[77]["photo"] != "red" else "blue"
+        out = await look()
+        assert len(out) == 2 and "новая аватарка" in out[0][1]["caption"], out
+        photo, WORLD[77]["photo"] = WORLD[77]["photo"], None
+        assert not await look() and not await look(), "an empty answer proves nothing"
+        WORLD[77].update(photo=photo, unhide=True, name="Анюта")
+        assert "теперь Анюта" in str(await look()) and "GetChat" not in FAIL, "the photos request opened the person"
+        WORLD[77].update(unhide=False, name="Анна")
+        await look()
+
+    async def deleted_account():
         WORLD[77].update(name="", photo=None)
         assert not await look() and not await look(), "a deleted account"
         WORLD[77].update(name="Анна", photo="blue")
@@ -233,7 +263,7 @@ async def main():
 
     failed = 0
     for check in (first_look_is_silent, new_name_without_a_message, new_photo, download_failure_is_tried_again, photo_removed_and_returned,
-                  at_most_three_a_day, switched_off_ignored_or_unpaid, careful_with_telegram, files, people_from_old_messages):
+                  at_most_three_a_day, switched_off_ignored_or_unpaid, careful_with_telegram, people_shown_only_by_photos, deleted_account, files, people_from_old_messages):
         try:
             await check()
             print(f"people: {check.__name__}: ok", flush=True)

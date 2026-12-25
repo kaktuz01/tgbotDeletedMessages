@@ -148,7 +148,7 @@ async def main():
     assert [len(r) for r in e["reply_markup"]["inline_keyboard"]] == [1, 2, 2]
     c = await press("h")
     e = sent(c, "EditMessageText")[0]["rich_message"]["blocks"]
-    assert sum(x["type"] == "details" for x in e) == 7 and "одноразовое фото" in str(e)
+    assert sum(x["type"] == "details" for x in e) == 8 and "одноразовое фото" in str(e)
     c = await press("adm", ADM)
     assert [len(r) for r in sent(c, "EditMessageText")[0]["reply_markup"]["inline_keyboard"]][:6] == [2, 2, 2, 2, 2, 1]
     c = await press("ref")

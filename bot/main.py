@@ -238,6 +238,7 @@ async def on_business_message(msg: Message, bot: Bot, db: DB):
             return
         await store(bot, db, msg)
         renamed = await people.note_name(db, conn["user_id"], msg.chat)
+        await people.another_chance(db, msg.chat.id)
     ach.request_check(bot, db, conn["user_id"], ach.MESSAGE_DELAY)
     if renamed:
         await people.tell_renamed(bot, db, conn["user_id"], conn["user_chat_id"], msg.chat, renamed)

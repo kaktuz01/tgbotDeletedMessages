@@ -171,7 +171,7 @@ async def main():
     assert {"tip_schedule", "howto_connect"} <= done, done
     # Mon 28.12: the New Year post is not due yet (window from 30.12) -> the next post goes out
     assert await C.channel_tick(bot, db, at(2026, 12, 28))
-    assert "newyear" not in await db.channel_done_ids() and "achievements_intro" in await db.channel_done_ids()
+    assert "newyear" not in await db.channel_done_ids() and "tip_edit" in await db.channel_done_ids()
     assert await C.channel_tick(bot, db, at(2026, 12, 30))               # Wed 30.12: New Year post
     assert "newyear" in await db.channel_done_ids()
     # a slot missed by many hours (bot was down) is not posted late
